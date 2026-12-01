@@ -17,8 +17,9 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 
 import bcrypt
+import httpx
 import jwt
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
 
 from state.postgres import db
@@ -45,14 +46,16 @@ JWT_TTL_HOURS = 1  # short-lived local fallback tokens
 
 
 def _create_local_token(user_id: int, email: str, role: str) -> str:
-    """Create a signed local JWT for fallback sessions."""
+    """Create a signed local JWT for fallback sessions without elevating scoped operators."""
     now = datetime.now(timezone.utc)
+    norm_role = (role or "cpo-operator").strip().lower()
+    token_roles = ["superadmin", "cpo-admin"] if norm_role == "superadmin" else [norm_role]
     return jwt.encode(
         {
             "sub": str(user_id),
             "email": email,
-            "role": role,
-            "roles": [f"cpo-{role}" if role != "cpo-admin" else "cpo-admin", role],
+            "role": norm_role,
+            "roles": token_roles,
             "iat": now,
             "exp": now + timedelta(hours=JWT_TTL_HOURS),
         },
@@ -159,27 +162,30 @@ async def login(body: LoginRequest):
         refresh_token = kc_tokens.get("refresh_token")
         claims = verify_keycloak_token(access_token)
 
-        # Enforce CPO portal access boundary: drivers restricted to Driver App cannot log into CPO Admin
-        role_name = claims.get("role", "admin")
-        realm_roles = [str(r).lower() for r in (claims.get("roles") or [role_name])]
+        # Enforce CPO portal access boundary: require SUPERADMIN or explicit CPO entitlement
+        role_name = claims.get("platform_role") or claims.get("role", "user")
+        if isinstance(role_name, list):
+            role_name = role_name[0] if role_name else "user"
+        realm_roles = [str(r).lower() for r in (claims.get("roles") or claims.get("realm_access", {}).get("roles", []) or [role_name])]
         client_cpo_roles = (
             claims.get("resource_access", {}).get("app-cpo", {}).get("roles", [])
             if isinstance(claims.get("resource_access"), dict)
             else []
         )
         allowed_apps_attr = claims.get("allowed_apps") or []
-        is_superadmin = any("super" in r for r in realm_roles)
+        is_superadmin = "superadmin" in realm_roles or str(role_name).lower() == "superadmin"
         has_cpo_entitlement = (
             is_superadmin
             or "app:cpo" in client_cpo_roles
             or "cpo" in allowed_apps_attr
-            or role_name.lower() in ("admin", "superadmin", "cpo-admin", "site-operator", "fleet-manager")
+            or "cpo-admin" in realm_roles
         )
-        if not has_cpo_entitlement and str(role_name).lower() in ("driver", "ev_driver"):
+        if not has_cpo_entitlement:
             raise HTTPException(
                 status_code=403,
-                detail="This account only has Driver App access. Sign in via the Driver App instead.",
+                detail="This account does not have CPO Portal access.",
             )
+        effective_cpo_role = "superadmin" if is_superadmin else "cpo-operator"
         user_name = claims.get("name") or email.split("@")[0].capitalize()
         user_id = 1
         try:
@@ -189,7 +195,7 @@ async def login(body: LoginRequest):
                     user_id = row["id"]
                     await conn.execute(
                         "UPDATE ocpp.users SET name = $1, role = $2 WHERE id = $3",
-                        user_name, role_name, user_id
+                        user_name, effective_cpo_role, user_id
                     )
                 else:
                     new_row = await conn.fetchrow(
@@ -198,14 +204,14 @@ async def login(body: LoginRequest):
                         VALUES ($1, $2, $3, '')
                         RETURNING id
                         """,
-                        email, user_name, role_name
+                        email, user_name, effective_cpo_role
                     )
                     if new_row:
                         user_id = new_row["id"]
         except Exception as sync_err:
             logger.warning(f"Failed to sync Keycloak user to ocpp.users: {sync_err}")
 
-        logger.info(f"Keycloak authentication successful for {email} (role: {role_name})")
+        logger.info(f"Keycloak authentication successful for {email} (role: {effective_cpo_role})")
         return LoginResponse(
             token=access_token,
             access_token=access_token,
@@ -215,14 +221,72 @@ async def login(body: LoginRequest):
                 "id": user_id,
                 "email": email,
                 "name": user_name,
-                "role": role_name,
-                "roles": claims.get("roles", [role_name]),
+                "role": effective_cpo_role,
+                "roles": claims.get("roles", [effective_cpo_role]),
             },
         )
+    except HTTPException:
+        raise
     except Exception as kc_err:
-        logger.warning(f"Keycloak auth failed ({kc_err}), evaluating local credentials fallback...")
+        logger.warning(f"Keycloak auth unavailable or rejected ({kc_err}), checking Control Plane SSO bridge...")
 
-    # 2. Local Database Fallback (bcrypt against ocpp.users)
+    # 2. Unified Control Plane Bridge Fallback (/api/v1/auth/verify-app-login)
+    control_plane_url = os.getenv("CONTROL_PLANE_API_URL", "").strip().rstrip("/")
+    mgmt_key = os.getenv("MANAGEMENT_API_KEY") or config.api.api_key or ""
+    if control_plane_url and mgmt_key:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                bridge_resp = await client.post(
+                    f"{control_plane_url}/api/v1/auth/verify-app-login",
+                    headers={"X-API-Key": mgmt_key, "Content-Type": "application/json"},
+                    json={"email": email, "password": body.password, "app": "cpo"},
+                )
+            if bridge_resp.status_code in (401, 403):
+                err_detail = bridge_resp.json().get("message", "Invalid credentials or insufficient CPO Portal access.")
+                raise HTTPException(status_code=bridge_resp.status_code, detail=err_detail)
+            if bridge_resp.status_code == 200:
+                cp_user = bridge_resp.json().get("user") or {}
+                cp_role = str(cp_user.get("role") or "cpo-operator")
+                user_name = cp_user.get("name") or email.split("@")[0].capitalize()
+                cpo_role = "superadmin" if cp_role.upper() == "SUPERADMIN" else "cpo-operator"
+                user_id = 1
+                try:
+                    async with db.write() as conn:
+                        row = await conn.fetchrow("SELECT id FROM ocpp.users WHERE email = $1", email)
+                        if row:
+                            user_id = row["id"]
+                            await conn.execute(
+                                "UPDATE ocpp.users SET name = $1, role = $2 WHERE id = $3",
+                                user_name, cpo_role, user_id
+                            )
+                        else:
+                            new_row = await conn.fetchrow(
+                                "INSERT INTO ocpp.users (email, name, role, password_hash) VALUES ($1, $2, $3, '') RETURNING id",
+                                email, user_name, cpo_role
+                            )
+                            if new_row:
+                                user_id = new_row["id"]
+                except Exception as sync_err:
+                    logger.warning(f"CPO user sync notice: {sync_err}")
+                token = _create_local_token(user_id, email, cpo_role)
+                return LoginResponse(
+                    token=token,
+                    access_token=token,
+                    expires_in=JWT_TTL_HOURS * 3600,
+                    user={
+                        "id": user_id,
+                        "email": email,
+                        "name": user_name,
+                        "role": cp_role,
+                        "roles": [cp_role, cpo_role],
+                    },
+                )
+        except HTTPException:
+            raise
+        except Exception as cp_err:
+            logger.warning(f"Control plane bridge fallback notice: {cp_err}")
+
+    # 3. Local Database Fallback (bcrypt against ocpp.users)
     async with db.read() as conn:
         row = await conn.fetchrow(
             "SELECT id, email, name, role, password_hash FROM ocpp.users WHERE email = $1",
@@ -264,6 +328,72 @@ async def login(body: LoginRequest):
             "name": row["name"],
             "role": row["role"],
             "roles": [f"cpo-{row['role']}", row["role"]],
+        },
+    )
+
+
+@router.post("/sso-exchange")
+async def sso_exchange(request: Request):
+    """Exchange an active Control Plane httpOnly session cookie (mtt_sid) for a CPO Portal token."""
+    control_plane_url = os.getenv("CONTROL_PLANE_API_URL", "http://mttflex-app:8090").strip().rstrip("/")
+    cookie_header = request.headers.get("cookie", "")
+    if not cookie_header or "mtt_sid=" not in cookie_header:
+        raise HTTPException(status_code=401, detail="No active unified session.")
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            sess_resp = await client.get(
+                f"{control_plane_url}/api/v1/auth/session",
+                headers={"Cookie": cookie_header},
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Unified session verification unavailable: {exc}")
+
+    if sess_resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Unified session expired.")
+
+    payload = sess_resp.json()
+    cp_user = payload.get("user") or {}
+    email = str(cp_user.get("email") or "").strip().lower()
+    if not payload.get("authenticated") or not email:
+        raise HTTPException(status_code=401, detail="Unified session not authenticated.")
+
+    cp_role = str(cp_user.get("role") or "PLATFORM_SRE").upper()
+    allowed_apps = cp_user.get("allowedApps") or []
+    is_superadmin = cp_role == "SUPERADMIN"
+    if not is_superadmin and "cpo" not in allowed_apps:
+        raise HTTPException(status_code=403, detail="Account does not have CPO Portal access.")
+
+    user_name = cp_user.get("name") or email.split("@")[0].capitalize()
+    cpo_role = "superadmin" if is_superadmin else "cpo-operator"
+    user_id = 1
+    try:
+        async with db.write() as conn:
+            row = await conn.fetchrow("SELECT id FROM ocpp.users WHERE email = $1", email)
+            if row:
+                user_id = row["id"]
+                await conn.execute("UPDATE ocpp.users SET name = $1, role = $2 WHERE id = $3", user_name, cpo_role, user_id)
+            else:
+                new_row = await conn.fetchrow(
+                    "INSERT INTO ocpp.users (email, name, role, password_hash) VALUES ($1, $2, $3, '') RETURNING id",
+                    email, user_name, cpo_role
+                )
+                if new_row:
+                    user_id = new_row["id"]
+    except Exception as sync_err:
+        logger.warning(f"SSO exchange CPO user sync notice: {sync_err}")
+
+    token = _create_local_token(user_id, email, cpo_role)
+    return LoginResponse(
+        token=token,
+        access_token=token,
+        expires_in=JWT_TTL_HOURS * 3600,
+        user={
+            "id": user_id,
+            "email": email,
+            "name": user_name,
+            "role": cp_role,
+            "roles": [cp_role, cpo_role],
         },
     )
 

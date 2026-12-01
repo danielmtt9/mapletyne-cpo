@@ -2,13 +2,27 @@
 import logging
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi import HTTPException
 
 from core.api import api_post
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+@router.get("/login")
+@router.get("/app/login")
+async def driver_login_redirect():
+    """Route Driver App sign-in through the unified Admin auth experience."""
+    return RedirectResponse(url="/auth?app=driver_app&next=/app/&mode=login", status_code=302)
+
+
+@router.get("/signup")
+@router.get("/app/signup")
+async def driver_signup_redirect():
+    """Route Driver App sign-up through the unified Admin auth experience with instant 2FA."""
+    return RedirectResponse(url="/auth?app=driver_app&next=/app/&mode=signup", status_code=302)
 
 
 @router.get("/auth/{cp_id}/{connector}", response_class=HTMLResponse)

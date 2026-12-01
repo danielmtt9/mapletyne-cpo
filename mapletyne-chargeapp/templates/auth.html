@@ -73,8 +73,9 @@
       <button class="btn btn-primary" id="send-otp-btn" onclick="sendOtp()">
         {{ t.send_code | default('Send code') }} <span class="material-symbols-outlined" style="font-size:16px;">arrow_forward</span>
       </button>
-      <div style="margin-top:24px;text-align:center;">
+      <div style="margin-top:24px;text-align:center;display:flex;flex-direction:column;gap:8px;">
         <a href="/app/login" class="text-muted" style="font-size:13px;" onclick="showEmailForm(); return false;">{{ t.use_email | default('Use email') }}</a>
+        <a href="/auth?app=driver_app&amp;next=/app/&amp;mode=signup" style="font-size:13px;color:var(--accent,#48e260);text-decoration:none;font-weight:600;">Sign In / Sign Up with Account</a>
       </div>
     </div>
 

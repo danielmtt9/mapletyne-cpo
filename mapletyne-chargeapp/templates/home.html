@@ -14,6 +14,9 @@
       <img src="/skin/logo.svg?v=5" alt="Brand Logo" style="height:26px;max-width:160px;object-fit:contain;" onerror="this.onerror=null;this.src='/skin/logo.png?v=5';" />
     {% endif %}
   </a>
+  <a href="/auth?app=driver_app&amp;next=/app/&amp;mode=login" style="position:fixed;top:14px;right:14px;z-index:901;background:rgba(16,26,51,0.92);border:1px solid rgba(255,255,255,0.14);border-radius:9999px;padding:8px 14px;color:#f1f5f9;font-size:12px;font-weight:600;text-decoration:none;backdrop-filter:blur(16px);">
+    Sign In / Sign Up
+  </a>
   {% if flags.get('multi_language') %}
   <div id="lang-hint" style="position:fixed;bottom:80px;left:12px;z-index:899;display:flex;flex-direction:column;gap:6px;opacity:0.9;transition:opacity 0.6s;">
     <a href="?lang=nl" style="font-size:22px;text-decoration:none;line-height:1;font-weight:600;{% if lang == 'nl' or not lang %}opacity:1{% else %}opacity:0.4{% endif %};transition:opacity 0.15s;">NL</a>

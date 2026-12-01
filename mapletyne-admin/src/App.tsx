@@ -58,6 +58,7 @@ export const App: React.FC = () => {
                 <CookieConsentBanner />
                 <Routes>
                   <Route path="/login" element={<LoginPage />} />
+                  <Route path="/signup" element={<LoginPage defaultMode="signup" />} />
                   <Route
                     path="/editor/:pageId"
                     element={

@@ -18,7 +18,8 @@ from typing import Optional, Dict, Any, List
 logger = logging.getLogger(__name__)
 
 KEYCLOAK_URL = os.getenv("KEYCLOAK_URL", "http://keycloak:8080/auth").rstrip("/")
-KEYCLOAK_REALM = os.getenv("KEYCLOAK_REALM", "opencpo")
+KEYCLOAK_REALM = os.getenv("KEYCLOAK_REALM", "control-plane")
+KEYCLOAK_CLIENT_ID = os.getenv("KEYCLOAK_CLIENT_ID", "app-cpo")
 KEYCLOAK_ADMIN = os.getenv("KEYCLOAK_ADMIN", "admin")
 KEYCLOAK_ADMIN_PASSWORD = os.getenv("KEYCLOAK_ADMIN_PASSWORD", "admin")
 
@@ -134,7 +135,7 @@ async def create_keycloak_user(
 async def authenticate_direct_grant(
     username: str,
     password: str,
-    client_id: str = "opencpo-admin-ui",
+    client_id: str = KEYCLOAK_CLIENT_ID,
     client_secret: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Authenticate a user with Keycloak via Direct Access Grant."""
@@ -158,7 +159,7 @@ async def authenticate_direct_grant(
 
 async def refresh_access_token(
     refresh_token: str,
-    client_id: str = "opencpo-admin-ui",
+    client_id: str = KEYCLOAK_CLIENT_ID,
     client_secret: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Exchange a refresh token for a new access token."""
@@ -210,15 +211,18 @@ def verify_keycloak_token(token: str) -> Dict[str, Any]:
             "mapletyne-admin",
             "mapletyne-chargeapp",
         }
-        for env_k in ("PUBLIC_BASE_URL", "PUBLIC_URL", "KEYCLOAK_URL", "CORE_API_PUBLIC_URL", "CPO_ADMIN_URL"):
+        for env_k in ("PUBLIC_BASE_URL", "PUBLIC_URL", "KEYCLOAK_URL", "CORE_API_PUBLIC_URL", "CPO_ADMIN_URL", "PRIMARY_DOMAIN"):
             v = os.getenv(env_k)
             if v:
-                h = urllib.parse.urlparse(v).hostname
+                parsed = urllib.parse.urlparse(v if "://" in v else f"https://{v}")
+                h = parsed.hostname
                 if h:
                     trusted_hosts.add(h)
 
+        primary_domain = (os.getenv("PRIMARY_DOMAIN") or "").strip().lower().split(":")[0]
         is_trusted_host = (
             iss_host in trusted_hosts
+            or (bool(primary_domain) and (iss_host == primary_domain or iss_host.endswith(f".{primary_domain}")))
             or iss_host.endswith(".mapletyne.com")
             or iss_host.endswith(".trycloudflare.com")
             or iss_host.startswith("172.")
@@ -232,7 +236,7 @@ def verify_keycloak_token(token: str) -> Dict[str, Any]:
         allowed_clients = set(
             c.strip() for c in os.getenv(
                 "KEYCLOAK_ALLOWED_CLIENTS",
-                "opencpo-admin-ui,opencpo-charge-app,opencpo-backend,mapletyne-admin,mapletyne-chargeapp,account",
+                "app-cpo,app-driver,app-control-plane,control-plane-web,control-plane-admin,opencpo-admin-ui,opencpo-charge-app,opencpo-backend,mapletyne-admin,mapletyne-chargeapp,account",
             ).split(",") if c.strip()
         )
         aud = claims.get("aud", [])
@@ -243,18 +247,27 @@ def verify_keycloak_token(token: str) -> Dict[str, Any]:
         
         # Extract normalized roles
         realm_roles: List[str] = claims.get("realm_access", {}).get("roles", [])
+        realm_roles_lower = [str(r).lower() for r in realm_roles]
+        platform_role_raw = claims.get("platform_role")
+        platform_role_str = (
+            str(platform_role_raw[0]).lower()
+            if isinstance(platform_role_raw, list) and platform_role_raw
+            else str(platform_role_raw or "").lower()
+        )
         claims["roles"] = realm_roles
-        
-        # Determine highest role
-        if "cpo-admin" in realm_roles or "admin" in realm_roles:
-            claims["role"] = "admin"
-        elif "site-operator" in realm_roles:
+
+        # Determine highest role (keep superadmin strictly distinct from scoped cpo-admin)
+        if "superadmin" in realm_roles_lower or platform_role_str == "superadmin":
+            claims["role"] = "superadmin"
+        elif "cpo-admin" in realm_roles_lower or "admin" in realm_roles_lower:
+            claims["role"] = "cpo-admin"
+        elif "site-operator" in realm_roles_lower:
             claims["role"] = "operator"
-        elif "billing-manager" in realm_roles:
+        elif "billing-manager" in realm_roles_lower:
             claims["role"] = "billing"
-        elif "fleet-manager" in realm_roles:
+        elif "fleet-manager" in realm_roles_lower:
             claims["role"] = "fleet"
-        elif "driver" in realm_roles or "cpo-driver" in realm_roles:
+        elif "driver" in realm_roles_lower or "cpo-driver" in realm_roles_lower or "ev_driver" in realm_roles_lower:
             claims["role"] = "driver"
         else:
             claims["role"] = "user"

@@ -43,8 +43,11 @@ const getInitials = (name: string, email?: string): string => {
 
 const formatRole = (role?: string, roles?: string[]): string => {
   const r = (role || (roles && roles[0]) || '').toLowerCase();
-  if (r.includes('super') || r.includes('cpo-admin') || r === 'superadmin' || r === 'admin') {
+  if (r === 'superadmin' || r === 'super admin' || r === 'super_admin') {
     return 'Super Admin';
+  }
+  if (r.includes('cpo-admin') || r.includes('cpo-operator') || r === 'admin') {
+    return 'CPO Operator';
   }
   if (r.includes('operator')) {
     return 'Site Operator';
@@ -55,7 +58,7 @@ const formatRole = (role?: string, roles?: string[]): string => {
   if (r.includes('driver')) {
     return 'EV Driver';
   }
-  return 'Admin';
+  return 'Operator';
 };
 
 const getTimeGreeting = (): string => {
@@ -93,7 +96,7 @@ const loadInitialUser = (): AuthUser => {
     const storedUserStr = localStorage.getItem('mapletyne_user') || localStorage.getItem('opencpo_user');
     if (storedUserStr) {
       const parsed = JSON.parse(storedUserStr);
-      const name = parsed.name || (parsed.email ? parsed.email.split('@')[0].replace('.', ' ').replace(/\b\w/g, (l: string) => l.toUpperCase()) : 'Daniel Aroko');
+      const name = parsed.name || (parsed.email ? parsed.email.split('@')[0].replace('.', ' ').replace(/\b\w/g, (l: string) => l.toUpperCase()) : 'Operator');
       const email = parsed.email || '';
       const role = formatRole(parsed.role, parsed.roles);
       return {
@@ -110,7 +113,7 @@ const loadInitialUser = (): AuthUser => {
       const claims = parseJwtPayload(token);
       if (claims) {
         const email = claims.email || claims.preferred_username || '';
-        const name = claims.name || (email ? email.split('@')[0].replace('.', ' ').replace(/\b\w/g, (l: string) => l.toUpperCase()) : 'Daniel Aroko');
+        const name = claims.name || (email ? email.split('@')[0].replace('.', ' ').replace(/\b\w/g, (l: string) => l.toUpperCase()) : 'Operator');
         const role = formatRole(claims.role, claims.roles);
         return {
           id: claims.sub,
@@ -153,9 +156,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.removeItem('mapletyne_admin_jwt');
     localStorage.removeItem('opencpo_admin_jwt');
     localStorage.removeItem('opencpo_refresh_token');
+    localStorage.removeItem('mapletyne_refresh_token');
     localStorage.removeItem('mapletyne_user');
     localStorage.removeItem('opencpo_user');
-    window.location.href = withBasePath('/login');
+    fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'include' })
+      .catch(() => {})
+      .finally(() => {
+        window.location.href = withBasePath('/login');
+      });
   };
 
   return (

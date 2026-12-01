@@ -1,15 +1,15 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, ApiError } from '@/lib/api-client';
+import { getApiBasePath } from '@/lib/base-path';
 import { useTheme } from '@/lib/theme-provider';
-
 
 interface AuthResponse {
   token?: string;
   access_token?: string;
   refresh_token?: string;
   user?: {
-    id?: number;
+    id?: number | string;
     email?: string;
     name?: string;
     role?: string;
@@ -17,646 +17,576 @@ interface AuthResponse {
   };
 }
 
-interface RegisterInitiateResponse {
-  ok: boolean;
-  email: string;
-  ttl_seconds: number;
-  message: string;
+interface LoginPageProps {
+  defaultMode?: 'login' | 'signup';
 }
 
-type AuthTab = 'login' | 'register';
-type UserRole = 'driver' | 'site-operator' | 'fleet-manager';
+const APP_CATALOG = [
+  { id: 'control_plane', name: 'Operations Console' },
+  { id: 'cpo', name: 'CPO Portal' },
+  { id: 'crm', name: 'CRM' },
+  { id: 'data_studio', name: 'Data Studio' },
+  { id: 'page_builder', name: 'Page Builder' },
+  { id: 'driver_app', name: 'Driver App' },
+  { id: 'infrastructure', name: 'Cluster Console' },
+] as const;
 
-export const LoginPage: React.FC = () => {
+type PlatformAppId = (typeof APP_CATALOG)[number]['id'];
+
+export const LoginPage: React.FC<LoginPageProps> = ({ defaultMode = 'login' }) => {
   const navigate = useNavigate();
   const { branding } = useTheme();
 
-  // Tab State (Invite-Only Sign In)
-  const [activeTab] = useState<AuthTab>('login');
+  const initialParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const queryMode = initialParams?.get('mode');
+  const [mode, setMode] = useState<'login' | 'signup' | 'forgot'>(
+    queryMode === 'signup' ? 'signup' : defaultMode
+  );
+  const [signupStep, setSignupStep] = useState<'details' | 'pending' | 'mfa'>('details');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [fullName, setFullName] = useState('');
+  const [requestedApps, setRequestedApps] = useState<PlatformAppId[]>(['cpo']);
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaToken, setMfaToken] = useState('');
+  const [mfaManualKey, setMfaManualKey] = useState('');
+  const [otpAuthUri, setOtpAuthUri] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
 
-  // Active logo for watermark and header
   const activeLogo = branding.logo_data_uri || branding.logo_url || '';
+  const orgName = branding.company_name || branding.app_title || 'Control Panel';
 
-  // Sign In Form State
-  const [loginEmail, setLoginEmail] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
-  const [loginError, setLoginError] = useState<string | null>(null);
+  const hasMinLength = password.length >= 8;
+  const hasUppercase = /[A-Z]/.test(password);
+  const hasNumber = /[0-9]/.test(password);
+  const hasSpecial = /[^A-Za-z0-9]/.test(password);
+  const strengthScore = [hasMinLength, hasUppercase, hasNumber, hasSpecial].filter(Boolean).length;
 
-  // Registration Form State
-  const [regName, setRegName] = useState('');
-  const [regEmail, setRegEmail] = useState('');
-  const [regPassword, setRegPassword] = useState('');
-  const [regRole, setRegRole] = useState<UserRole>('site-operator');
-  const [regCompany, setRegCompany] = useState('');
-  const [regPhone, setRegPhone] = useState('');
-  const [isRegistering, setIsRegistering] = useState(false);
-  const [regError, setRegError] = useState<string | null>(null);
-
-  // OTP Verification Modal State
-  const [showOtpModal, setShowOtpModal] = useState(false);
-  const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
-  const [otpError, setOtpError] = useState<string | null>(null);
-  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
-  const [isResendingOtp, setIsResendingOtp] = useState(false);
-  const [resendSuccess, setResendSuccess] = useState<string | null>(null);
-  const [countdown, setCountdown] = useState(600); // 10 minutes in seconds
-
-  const otpInputRefs = useRef<(HTMLInputElement | null)[]>([]);
-
-  // Countdown Timer Effect
-  useEffect(() => {
-    let timer: NodeJS.Timeout;
-    if (showOtpModal && countdown > 0) {
-      timer = setInterval(() => {
-        setCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-      }, 1000);
-    }
-    return () => clearInterval(timer);
-  }, [showOtpModal, countdown]);
-
-  // Focus first OTP input when modal opens
-  useEffect(() => {
-    if (showOtpModal) {
-      setTimeout(() => {
-        otpInputRefs.current[0]?.focus();
-      }, 150);
-    }
-  }, [showOtpModal]);
-
-  const formatCountdown = (seconds: number) => {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-  };
-
-  // Helper to store tokens and navigate
-  const handleAuthSuccess = (res: AuthResponse) => {
+  const storeSessionAndEnter = (res: AuthResponse) => {
     const jwt = res.access_token || res.token;
-    if (jwt) {
-      localStorage.setItem('mapletyne_admin_jwt', jwt);
-      localStorage.setItem('opencpo_admin_jwt', jwt);
-      if (res.refresh_token) {
-        localStorage.setItem('opencpo_refresh_token', res.refresh_token);
-        localStorage.setItem('mapletyne_refresh_token', res.refresh_token);
+    if (!jwt) return false;
+    localStorage.setItem('mapletyne_admin_jwt', jwt);
+    localStorage.setItem('opencpo_admin_jwt', jwt);
+    if (res.refresh_token) {
+      localStorage.setItem('opencpo_refresh_token', res.refresh_token);
+      localStorage.setItem('mapletyne_refresh_token', res.refresh_token);
+    }
+    if (res.user) {
+      localStorage.setItem('mapletyne_user', JSON.stringify(res.user));
+      localStorage.setItem('opencpo_user', JSON.stringify(res.user));
+    }
+    navigate('/');
+    return true;
+  };
+
+  // Seamless Single Sign-On exchange when an operator is already authenticated on the main portal
+  useEffect(() => {
+    let active = true;
+    const trySsoExchange = async () => {
+      try {
+        const res = await fetch(`${getApiBasePath()}/admin/auth/sso-exchange`, {
+          method: 'POST',
+          credentials: 'include',
+        });
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as AuthResponse;
+        if (active) storeSessionAndEnter(data);
+      } catch {
+        // Ignore when no unified cookie is active
       }
-      if (res.user) {
-        localStorage.setItem('mapletyne_user', JSON.stringify(res.user));
-        localStorage.setItem('opencpo_user', JSON.stringify(res.user));
+    };
+    void trySsoExchange();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const resetMessages = () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+  };
+
+  const toggleRequestedApp = (appId: PlatformAppId) => {
+    setRequestedApps((prev) =>
+      prev.includes(appId) ? prev.filter((id) => id !== appId) : [...prev, appId]
+    );
+  };
+
+  const handleSignupRequest = async () => {
+    if (!email || !fullName || !password) {
+      setErrorMsg('Please complete all required fields.');
+      return;
+    }
+    if (password.length < 8) {
+      setErrorMsg('Password must be at least 8 characters long.');
+      return;
+    }
+    if (requestedApps.length === 0) {
+      setErrorMsg('Select at least one application you need access to.');
+      return;
+    }
+
+    resetMessages();
+    setLoading(true);
+    try {
+      const isDriverOnly = requestedApps.length === 1 && requestedApps[0] === 'driver_app';
+      const res = await fetch('/api/v1/auth/signup-request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          fullName,
+          password,
+          requestedApps,
+          appContext: isDriverOnly ? 'driver_app' : 'cpo',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status === 'error') {
+        throw new Error(data.message || 'Unable to submit access request.');
       }
-      navigate('/');
+
+      if (data.status === 'approved_driver' && data.mfaSetupToken) {
+        setMfaToken(data.mfaSetupToken);
+        setMfaManualKey(data.manualKey || '');
+        setOtpAuthUri(data.otpAuthUri || '');
+        setSignupStep('mfa');
+        setSuccessMsg('Driver account created. Complete 2-step authenticator verification to continue.');
+      } else {
+        setSignupStep('pending');
+        setSuccessMsg(
+          data.message || 'Access request submitted. An administrator must approve your request within 15 minutes.'
+        );
+      }
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Error submitting access request.');
+    } finally {
+      setLoading(false);
     }
   };
 
-  // ── Handle Sign In ────────────────────────────────────────────────────────
-  const handleLoginSubmit = async (e: React.FormEvent) => {
+  const handleVerifyMfa = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsLoggingIn(true);
-    setLoginError(null);
-
+    if (!mfaCode || mfaCode.trim().length !== 6) {
+      setErrorMsg('Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+    resetMessages();
+    setLoading(true);
     try {
-      const res = await api.post<AuthResponse>('/admin/auth/login', {
-        email: loginEmail,
-        username: loginEmail,
-        password: loginPassword,
+      const res = await fetch('/api/v1/auth/mfa/verify', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: mfaCode.trim(),
+          mfaToken,
+        }),
       });
-
-      const jwt = res.access_token || res.token;
-      if (jwt) {
-        handleAuthSuccess(res);
-      } else {
-        setLoginError('Authentication succeeded but no token was received.');
+      const data = await res.json();
+      if (!res.ok || data.status === 'error') {
+        throw new Error(data.message || 'Two-factor verification failed.');
       }
-    } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setLoginError(err.message || 'Invalid email or password.');
-      } else {
-        setLoginError('Authentication service unavailable. Please check your credentials.');
+      if (requestedApps.length === 1 && requestedApps[0] === 'driver_app') {
+        window.location.assign('/app/');
+        return;
       }
+      window.location.assign('/apps');
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Unable to verify authenticator code.');
     } finally {
-      setIsLoggingIn(false);
+      setLoading(false);
     }
   };
 
-  // ── Handle Step 1 Registration (Initiate OTP) ─────────────────────────────
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsRegistering(true);
-    setRegError(null);
-
-    if (regPassword.length < 6) {
-      setRegError('Password must be at least 6 characters long.');
-      setIsRegistering(false);
+    if (mode === 'signup') {
+      if (signupStep === 'details') {
+        await handleSignupRequest();
+      } else if (signupStep === 'mfa') {
+        await handleVerifyMfa(e);
+      }
       return;
     }
 
+    resetMessages();
+    setLoading(true);
     try {
-      await api.post<RegisterInitiateResponse>('/admin/auth/register/initiate', {
-        name: regName,
-        email: regEmail,
-        password: regPassword,
-        role: regRole,
-        company: regCompany || undefined,
-        phone: regPhone || undefined,
-      });
-
-      setCountdown(600);
-      setOtpDigits(['', '', '', '', '', '']);
-      setOtpError(null);
-      setResendSuccess(null);
-      setShowOtpModal(true);
+      if (mode === 'login') {
+        const res = await api.post<AuthResponse>('/admin/auth/login', {
+          email,
+          username: email,
+          password,
+        });
+        if (!storeSessionAndEnter(res)) {
+          setErrorMsg('Authentication succeeded but no token was received.');
+        }
+      } else if (mode === 'forgot') {
+        const res = await fetch('/api/v1/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        });
+        const data = await res.json();
+        setSuccessMsg(data.message || 'Password recovery instructions sent.');
+      }
     } catch (err: unknown) {
       if (err instanceof ApiError) {
-        setRegError(err.message || 'Failed to initiate registration.');
+        setErrorMsg(err.message || 'Invalid email or password.');
       } else {
-        setRegError('Registration service temporarily unavailable.');
+        setErrorMsg('Authentication service unavailable. Please check your credentials.');
       }
     } finally {
-      setIsRegistering(false);
+      setLoading(false);
     }
   };
 
-  // ── Handle OTP Input Changes (Auto Focus Next) ────────────────────────────
-  const handleOtpChange = (index: number, val: string) => {
-    const cleanVal = val.replace(/\D/g, '');
-    if (!cleanVal && val !== '') return;
-
-    const newDigits = [...otpDigits];
-    if (cleanVal.length > 1) {
-      const pasted = cleanVal.slice(0, 6).split('');
-      pasted.forEach((char, i) => {
-        if (i < 6) newDigits[i] = char;
-      });
-      setOtpDigits(newDigits);
-      const nextIdx = Math.min(pasted.length, 5);
-      otpInputRefs.current[nextIdx]?.focus();
-      return;
-    }
-
-    newDigits[index] = cleanVal;
-    setOtpDigits(newDigits);
-
-    if (cleanVal && index < 5) {
-      otpInputRefs.current[index + 1]?.focus();
-    }
-  };
-
-  const handleOtpKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace' && !otpDigits[index] && index > 0) {
-      otpInputRefs.current[index - 1]?.focus();
-    }
-  };
-
-  // ── Handle Step 2 OTP Verification & Auto-Login ───────────────────────────
-  const handleVerifyOtp = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const fullCode = otpDigits.join('');
-    if (fullCode.length !== 6) {
-      setOtpError('Please enter all 6 digits of your verification code.');
-      return;
-    }
-
-    setIsVerifyingOtp(true);
-    setOtpError(null);
-
-    try {
-      const res = await api.post<AuthResponse>('/admin/auth/register/verify', {
-        email: regEmail,
-        code: fullCode,
-      });
-
-      handleAuthSuccess(res);
-    } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setOtpError(err.message || 'Invalid verification code.');
-      } else {
-        setOtpError('Verification failed. Please try again.');
-      }
-    } finally {
-      setIsVerifyingOtp(false);
-    }
-  };
-
-  // ── Handle Resend OTP Code ────────────────────────────────────────────────
-  const handleResendOtp = async () => {
-    setIsResendingOtp(true);
-    setResendSuccess(null);
-    setOtpError(null);
-
-    try {
-      await api.post('/admin/auth/register/resend', {
-        email: regEmail,
-      });
-      setResendSuccess('A new 6-digit code has been dispatched to your email.');
-      setCountdown(600);
-    } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setOtpError(err.message || 'Failed to resend code.');
-      } else {
-        setOtpError('Could not resend verification email.');
-      }
-    } finally {
-      setIsResendingOtp(false);
-    }
-  };
+  const qrImageSrc = otpAuthUri
+    ? `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(otpAuthUri)}`
+    : '';
 
   return (
-    <div className="min-h-screen bg-[#070d19] bg-[radial-gradient(ellipse_80%_80%_at_50%_-20%,rgba(78,222,163,0.15),rgba(255,255,255,0))] flex items-center justify-center p-4 font-body relative overflow-hidden">
-      {/* Ambient background logo watermark at 40% opacity with blur */}
-      {activeLogo && (
-        <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden flex items-center justify-center opacity-40 select-none">
-          <img
-            src={activeLogo}
-            alt=""
-            aria-hidden="true"
-            className="w-[60vw] max-w-[700px] max-h-[700px] object-contain filter blur-[40px] saturate-150 transform scale-110"
-          />
-          <div className="absolute inset-0  bg-slate-950/60" />
-        </div>
-      )}
-
-      {/* Background Decorative Rings */}
-      <div className="absolute -top-40 -left-40 w-96 h-96 bg-primary/10 rounded-full blur-3xl pointer-events-none" />
-      <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-blue-500/10 rounded-full blur-3xl pointer-events-none" />
-
-      {/* Main Glassmorphism Card */}
-      <div className="w-full max-w-lg bg-surface-container border border-white/10 rounded-2xl p-8 shadow-2xl space-y-6 relative z-10 transition-all duration-300">
-        
-        {/* Centered Official Logo Header Branding */}
-        <div className="text-center space-y-3">
-          {activeLogo ? (
-            <div className="mx-auto flex items-center justify-center">
-              <img
-                src={activeLogo}
-                alt={branding.company_name || 'Company Logo'}
-                className="h-14 max-w-[220px] object-contain mx-auto"
-              />
-            </div>
-          ) : (
-            <div className="w-12 h-12 bg-gradient-to-tr from-primary to-emerald-500 text-surface-dark flex items-center justify-center font-extrabold font-headline text-2xl rounded-2xl mx-auto shadow-lg shadow-primary/20 ring-1 ring-white/20">
-              <span className="material-symbols-outlined text-3xl text-[#070d19]" aria-hidden="true">bolt</span>
-            </div>
-          )}
-          <div>
-            <h1 className="font-headline text-2xl font-bold tracking-tight text-white">
-              {branding.app_title || branding.company_name || 'CPO Operations Portal'}
-            </h1>
-            <p className="text-xs font-mono uppercase tracking-widest text-slate-400 mt-1">
-              {branding.portal_tagline || 'Charge Point Operator Portal'}
-            </p>
-          </div>
-        </div>
-
-        {/* Enterprise Invite-Only Access Notice */}
-        <div className="px-3 py-2 rounded-xl bg-[#070d19]/80 border border-white/5 text-center text-xs font-mono text-slate-400">
-          Authorized Operator Sign-In Only
-        </div>
-
-        {/* ── SIGN IN TAB ─────────────────────────────────────────────────── */}
-        {activeTab === 'login' && (
-          <div className="space-y-4">
-            {loginError && (
-              <div id="error-banner" className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-red-400 text-xs font-mono flex items-start space-x-2">
-                <span className="material-symbols-outlined text-base flex-shrink-0 mt-0.5" aria-hidden="true">error</span>
-                <span>{loginError}</span>
-              </div>
-            )}
-
-            <form id="login-form" onSubmit={handleLoginSubmit} className="space-y-4 font-body">
-              <div>
-                <label className="block text-sm font-semibold text-slate-200 mb-1.5 flex items-center gap-1.5">
-                  <span className="material-symbols-outlined text-base text-primary" aria-hidden="true">mail</span>
-                  Email / Operator ID
-                </label>
-                <div className="relative">
-                  <input
-                    id="username"
-                    name="username"
-                    type="text"
-                    required
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="operator@domain.com"
-                    className="w-full bg-[#070d19]/80 border border-white/10 focus:border-primary/60 focus:ring-2 focus:ring-primary/20 rounded-xl h-11 px-4 text-slate-100 font-sans text-base placeholder:text-slate-500 outline-none transition-all"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-sm font-semibold text-slate-200 flex items-center gap-1.5">
-                    <span className="material-symbols-outlined text-base text-primary" aria-hidden="true">lock</span>
-                    Password
-                  </label>
-                </div>
-                <input
-                  id="password"
-                  name="password"
-                  type="password"
-                  required
-                  placeholder="••••••••••••••••"
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  className="w-full bg-[#070d19]/80 border border-white/10 focus:border-primary/60 focus:ring-2 focus:ring-primary/20 rounded-xl h-11 px-4 text-slate-100 font-sans text-base placeholder:text-slate-500 outline-none transition-all"
-                />
-              </div>
-
-              <button
-                id="submit-btn"
-                type="submit"
-                disabled={isLoggingIn}
-                className="w-full py-3.5 bg-gradient-to-r from-primary to-emerald-400 text-[#070d19] font-headline font-bold text-sm tracking-wide rounded-xl shadow-lg shadow-primary/20 hover:opacity-95 active:scale-[0.99] transition-all flex items-center justify-center gap-2 uppercase cursor-pointer disabled:opacity-50"
-              >
-                {isLoggingIn ? (
-                  <>
-                    <span className="material-symbols-outlined text-base animate-spin" aria-hidden="true">refresh</span>
-                    Authenticating...
-                  </>
-                ) : (
-                  <>
-                    <span className="material-symbols-outlined text-base" aria-hidden="true">verified_user</span>
-                    Sign In to System
-                  </>
-                )}
-              </button>
-            </form>
-          </div>
-        )}
-
-        {/* ── CREATE ACCOUNT TAB (STEP 1) ─────────────────────────────────── */}
-        {activeTab === 'register' && (
-          <div className="space-y-4">
-            {regError && (
-              <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-red-400 text-xs font-mono flex items-start space-x-2">
-                <span className="material-symbols-outlined text-base flex-shrink-0 mt-0.5" aria-hidden="true">error</span>
-                <span>{regError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleRegisterSubmit} className="space-y-3.5 font-body">
-              <div>
-                <label className="block text-sm font-semibold text-slate-200 mb-1.5 flex items-center gap-1.5">
-                  <span className="material-symbols-outlined text-base text-primary" aria-hidden="true">person</span>
-                  Full Name
-                </label>
-                <input
-                  id="reg-name"
-                  type="text"
-                  required
-                  placeholder="e.g. Alex Morgan"
-                  value={regName}
-                  onChange={(e) => setRegName(e.target.value)}
-                  className="w-full bg-[#070d19]/80 border border-white/10 focus:border-primary/60 focus:ring-2 focus:ring-primary/20 rounded-xl h-11 px-4 text-slate-100 font-sans text-base placeholder:text-slate-500 outline-none transition-all"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-semibold text-slate-200 mb-1.5 flex items-center gap-1.5">
-                  <span className="material-symbols-outlined text-base text-primary" aria-hidden="true">mail</span>
-                  Work Email Address
-                </label>
-                <input
-                  id="reg-email"
-                  type="email"
-                  required
-                  placeholder="alex@company.com"
-                  value={regEmail}
-                  onChange={(e) => setRegEmail(e.target.value)}
-                  className="w-full bg-[#070d19]/80 border border-white/10 focus:border-primary/60 focus:ring-2 focus:ring-primary/20 rounded-xl h-11 px-4 text-slate-100 font-sans text-base placeholder:text-slate-500 outline-none transition-all"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-semibold text-slate-200 mb-1.5 flex items-center gap-1.5">
-                  <span className="material-symbols-outlined text-base text-primary" aria-hidden="true">lock</span>
-                  Password (min 6 characters)
-                </label>
-                <input
-                  id="reg-password"
-                  type="password"
-                  required
-                  placeholder="••••••••••••••••"
-                  value={regPassword}
-                  onChange={(e) => setRegPassword(e.target.value)}
-                  className="w-full bg-[#070d19]/80 border border-white/10 focus:border-primary/60 focus:ring-2 focus:ring-primary/20 rounded-xl h-11 px-4 text-slate-100 font-sans text-base placeholder:text-slate-500 outline-none transition-all"
-                />
-              </div>
-
-              {/* Role Selector Pills */}
-              <div>
-                <label className="block text-sm font-semibold text-slate-200 mb-1.5">
-                  Account Role & Workspace
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setRegRole('site-operator')}
-                    className={`p-2.5 rounded-xl border text-left transition-all flex flex-col items-center text-center justify-center gap-1.5 cursor-pointer ${
-                      regRole === 'site-operator'
-                        ? 'bg-primary/15 border-primary text-primary font-semibold shadow-sm'
-                        : 'bg-[#070d19]/60 border-white/10 text-slate-400 hover:border-white/20'
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-base" aria-hidden="true">memory</span>
-                    <span className="text-xs font-semibold leading-tight">Site Operator</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRegRole('fleet-manager')}
-                    className={`p-2.5 rounded-xl border text-left transition-all flex flex-col items-center text-center justify-center gap-1.5 cursor-pointer ${
-                      regRole === 'fleet-manager'
-                        ? 'bg-primary/15 border-primary text-primary font-semibold shadow-sm'
-                        : 'bg-[#070d19]/60 border-white/10 text-slate-400 hover:border-white/20'
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-base" aria-hidden="true">local_shipping</span>
-                    <span className="text-xs font-semibold leading-tight">Fleet Manager</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRegRole('driver')}
-                    className={`p-2.5 rounded-xl border text-left transition-all flex flex-col items-center text-center justify-center gap-1.5 cursor-pointer ${
-                      regRole === 'driver'
-                        ? 'bg-primary/15 border-primary text-primary font-semibold shadow-sm'
-                        : 'bg-[#070d19]/60 border-white/10 text-slate-400 hover:border-white/20'
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-base" aria-hidden="true">directions_car</span>
-                    <span className="text-xs font-semibold leading-tight">EV Driver</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Optional Company / Phone Details */}
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1 flex items-center gap-1">
-                    <span className="material-symbols-outlined text-sm text-primary" aria-hidden="true">business</span>
-                    Company (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Acme Energy"
-                    value={regCompany}
-                    onChange={(e) => setRegCompany(e.target.value)}
-                    className="w-full bg-[#070d19]/80 border border-white/10 focus:border-primary/60 focus:ring-2 focus:ring-primary/20 rounded-xl h-10 px-3 text-slate-100 font-sans text-sm placeholder:text-slate-500 outline-none transition-all"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1 flex items-center gap-1">
-                    <span className="material-symbols-outlined text-sm text-primary" aria-hidden="true">phone</span>
-                    Phone (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="+31 6 12345678"
-                    value={regPhone}
-                    onChange={(e) => setRegPhone(e.target.value)}
-                    className="w-full bg-[#070d19]/80 border border-white/10 focus:border-primary/60 focus:ring-2 focus:ring-primary/20 rounded-xl h-10 px-3 text-slate-100 font-sans text-sm placeholder:text-slate-500 outline-none transition-all"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={isRegistering}
-                className="w-full mt-2 py-3.5 bg-gradient-to-r from-primary to-emerald-400 text-[#070d19] font-headline font-bold text-sm tracking-wide rounded-xl shadow-lg shadow-primary/20 hover:opacity-95 active:scale-[0.99] transition-all flex items-center justify-center gap-2 uppercase cursor-pointer disabled:opacity-50"
-              >
-                {isRegistering ? (
-                  <>
-                    <span className="material-symbols-outlined text-base animate-spin" aria-hidden="true">refresh</span>
-                    Sending Code...
-                  </>
-                ) : (
-                  <>
-                    Continue to Email Verification
-                    <span className="material-symbols-outlined text-base" aria-hidden="true">arrow_forward</span>
-                  </>
-                )}
-              </button>
-            </form>
-          </div>
-        )}
-
-        {/* Footer info */}
-        <div className="text-center text-xs font-mono text-slate-400 pt-4 border-t border-white/5 flex items-center justify-center gap-2">
-          {branding.company_name ? (
-            <>
-              <span className="font-semibold text-slate-300">{branding.company_name}</span>
-              <span>•</span>
-            </>
-          ) : null}
-          <span>Enterprise Fleet &amp; Charge Control</span>
-        </div>
+    <div className="min-h-screen w-[100vw] max-w-[100%] bg-[#0B1326] flex flex-col items-center justify-center p-6 font-body">
+      <div className="w-[100%] max-w-md mb-4 flex items-center justify-between">
+        <a
+          href="/landing"
+          style={{ padding: '0.5em 0.875em' }}
+          className="min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-[#101A33] hover:bg-[#162242] border border-white/[0.1] text-sm font-medium text-slate-200 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
+        >
+          <span>&larr; Back to {orgName}</span>
+        </a>
       </div>
 
-      {/* ── STEP 2: 6-DIGIT EMAIL OTP VERIFICATION MODAL ─────────────────── */}
-      {showOtpModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="w-full max-w-md bg-[#0e172a] border border-primary/30 rounded-2xl p-7 shadow-2xl space-y-6 relative ring-1 ring-primary/20">
-            
-            {/* Modal Header */}
-            <div className="text-center space-y-2">
-              <div className="w-12 h-12 bg-primary/10 border border-primary/30 text-primary rounded-xl flex items-center justify-center mx-auto mb-2">
-                <span className="material-symbols-outlined text-2xl text-primary" aria-hidden="true">mail</span>
+      <div className="glass-panel max-w-md w-full p-6 rounded-3xl border border-white/[0.12] bg-[#101A33]/95 space-y-4 shadow-2xl relative">
+        {/* Centered Official Company Logo */}
+        <div className="text-center space-y-2 pt-1">
+          <div className="mx-auto flex items-center justify-center">
+            {activeLogo ? (
+              <img
+                src={activeLogo}
+                alt={orgName}
+                data-testid="auth-centered-logo"
+                className="h-14 max-w-[220px] object-contain mx-auto"
+              />
+            ) : (
+              <div
+                data-testid="auth-centered-logo"
+                className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-emerald-500 to-indigo-500 p-0.5 mx-auto shadow-lg shadow-emerald-500/20 flex items-center justify-center"
+              >
+                <div className="w-full h-full bg-[#0B1326] rounded-[14px] flex items-center justify-center">
+                  <span className="material-symbols-outlined text-2xl text-emerald-400" aria-hidden="true">bolt</span>
+                </div>
               </div>
-              <h2 className="font-headline text-xl font-bold text-white">
-                Verify Your Email
-              </h2>
-              <p className="text-xs text-slate-300 font-body">
-                We’ve sent a 6-digit verification code to:
+            )}
+          </div>
+
+          <h1 className="text-lg font-bold text-white tracking-tight">
+            {mode === 'login' && `Sign in to ${orgName}`}
+            {mode === 'signup' && signupStep !== 'mfa' && 'Request Platform Account'}
+            {mode === 'signup' && signupStep === 'mfa' && 'Set Up Two-Factor Authenticator'}
+            {mode === 'forgot' && 'Reset Account Password'}
+          </h1>
+          <p className="text-xs text-slate-400">
+            Single unified enterprise identity across all assigned applications
+          </p>
+        </div>
+
+        {/* Mode Switcher Tabs (Sign In / Sign Up) */}
+        {mode !== 'forgot' && signupStep !== 'mfa' && (
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#0B1326] border border-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => { setMode('login'); setSignupStep('details'); resetMessages(); }}
+              style={{ padding: '0.5em 0.75em' }}
+              className={`rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                mode === 'login' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => { setMode('signup'); setSignupStep('details'); resetMessages(); }}
+              style={{ padding: '0.5em 0.75em' }}
+              className={`rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                mode === 'signup' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Sign Up
+            </button>
+          </div>
+        )}
+
+        {mode === 'forgot' && (
+          <div className="flex items-center justify-between px-1">
+            <span className="text-xs text-slate-300 font-medium">Account Recovery</span>
+            <button
+              type="button"
+              onClick={() => { setMode('login'); resetMessages(); }}
+              className="text-xs text-indigo-400 hover:text-indigo-300 underline cursor-pointer"
+            >
+              &larr; Back to Sign In
+            </button>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div id="error-banner" className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2">
+            <span className="material-symbols-outlined text-base flex-shrink-0" aria-hidden="true">error</span>
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {successMsg && (
+          <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-center space-x-2">
+            <span className="material-symbols-outlined text-base flex-shrink-0" aria-hidden="true">check_circle</span>
+            <span>{successMsg}</span>
+          </div>
+        )}
+
+        {mode === 'signup' && signupStep === 'pending' ? (
+          <div className="space-y-4 py-2 text-center">
+            <div className="p-4 rounded-2xl bg-[#0B1326] border border-amber-500/30 space-y-2">
+              <span className="material-symbols-outlined text-3xl text-amber-400 mx-auto block" aria-hidden="true">verified_user</span>
+              <div className="text-sm font-semibold text-white">Awaiting Administrator Approval</div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Every Superadmin has been notified to review your request. For security, unapproved requests automatically expire after <strong>15 minutes</strong>.
               </p>
-              <div className="font-mono text-xs font-semibold text-primary bg-primary/10 py-1 px-3 rounded-lg inline-block">
-                {regEmail}
+            </div>
+            <button
+              type="button"
+              onClick={() => { setMode('login'); setSignupStep('details'); resetMessages(); }}
+              style={{ padding: '0.625em 1.25em' }}
+              className="w-full rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-slate-200 text-xs font-semibold cursor-pointer"
+            >
+              Return to Sign In
+            </button>
+          </div>
+        ) : mode === 'signup' && signupStep === 'mfa' ? (
+          <form onSubmit={handleVerifyMfa} className="space-y-4">
+            <div className="p-4 rounded-2xl bg-[#0B1326] border border-indigo-500/30 text-center space-y-3">
+              <p className="text-xs text-slate-300">
+                Scan this code with your authenticator app, then enter the 6-digit verification code below.
+              </p>
+              {qrImageSrc && (
+                <img
+                  src={qrImageSrc}
+                  alt="Authenticator QR Code"
+                  className="mx-auto w-36 h-36 rounded-xl bg-white p-2"
+                />
+              )}
+              {mfaManualKey && (
+                <div className="text-xs font-mono text-indigo-300 break-all">
+                  Setup Key: {mfaManualKey}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs text-slate-400 font-medium text-center block">
+                6-Digit Authenticator Code
+              </label>
+              <input
+                type="text"
+                maxLength={6}
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ''))}
+                placeholder="123456"
+                autoFocus
+                className="w-full text-center text-base tracking-[0.4em] font-mono py-2.5 bg-[#0B1326] border border-indigo-500/40 focus:border-indigo-400 rounded-xl text-white focus:outline-none"
+                required
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              style={{ padding: '0.625em 1.25em' }}
+              className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+            >
+              <span>{loading ? 'Verifying...' : 'Verify Two-Factor Code & Continue'}</span>
+              <span className="material-symbols-outlined text-base" aria-hidden="true">arrow_forward</span>
+            </button>
+          </form>
+        ) : (
+          <form id="login-form" onSubmit={handleSubmit} className="space-y-3">
+            {mode === 'signup' && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-xs text-slate-400 font-medium">Full Name</label>
+                  <div className="relative">
+                    <span className="material-symbols-outlined text-base text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true">person</span>
+                    <input
+                      type="text"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="Full Name"
+                      className="w-full pl-9 pr-3 py-2 bg-[#0B1326] border border-white/[0.08] focus:border-indigo-500/50 rounded-xl text-base text-slate-200 focus:outline-none"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs text-slate-400 font-medium">Applications Requested</label>
+                  <div className="grid grid-cols-2 gap-1.5 p-2.5 rounded-xl bg-[#0B1326] border border-white/[0.08]">
+                    {APP_CATALOG.map((app) => (
+                      <label
+                        key={app.id}
+                        className="flex items-center space-x-2 text-xs text-slate-300 cursor-pointer py-1 px-1.5 rounded hover:bg-white/[0.04]"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={requestedApps.includes(app.id)}
+                          onChange={() => toggleRequestedApp(app.id)}
+                          className="accent-emerald-500 rounded"
+                        />
+                        <span className="truncate">{app.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    Staff requests require administrator approval within 15 minutes; Driver App registration activates immediately with two-factor authentication.
+                  </p>
+                </div>
+              </>
+            )}
+
+            <div className="space-y-1">
+              <label className="text-xs text-slate-400 font-medium">Email Address</label>
+              <div className="relative">
+                <span className="material-symbols-outlined text-base text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true">mail</span>
+                <input
+                  id="username"
+                  name="username"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="operator@company.com"
+                  className="w-full pl-9 pr-3 py-2 bg-[#0B1326] border border-white/[0.08] focus:border-indigo-500/50 rounded-xl text-base text-slate-200 focus:outline-none"
+                  required
+                />
               </div>
             </div>
 
-            {/* Error or Success alerts */}
-            {otpError && (
-              <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-red-400 text-xs font-mono flex items-start space-x-2">
-                <span className="material-symbols-outlined text-base flex-shrink-0 mt-0.5" aria-hidden="true">error</span>
-                <span>{otpError}</span>
-              </div>
-            )}
-            {resendSuccess && (
-              <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-emerald-400 text-xs font-mono flex items-start space-x-2">
-                <span className="material-symbols-outlined text-base flex-shrink-0 mt-0.5" aria-hidden="true">check_circle</span>
-                <span>{resendSuccess}</span>
-              </div>
-            )}
-
-            {/* 6-Digit Pin Input Matrix */}
-            <form onSubmit={handleVerifyOtp} className="space-y-6">
-              <div className="flex justify-center gap-2.5">
-                {otpDigits.map((digit, idx) => (
-                  <input
-                    key={idx}
-                    ref={(el) => {
-                      otpInputRefs.current[idx] = el;
-                    }}
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={1}
-                    value={digit}
-                    onChange={(e) => handleOtpChange(idx, e.target.value)}
-                    onKeyDown={(e) => handleOtpKeyDown(idx, e)}
-                    className="w-12 h-14 bg-[#070d19] border border-white/15 focus:border-primary focus:ring-2 focus:ring-primary/40 rounded-xl text-center text-xl font-mono font-bold text-primary outline-none transition-all shadow-inner"
-                  />
-                ))}
-              </div>
-
-              {/* Timer info */}
-              <div className="flex items-center justify-between text-xs font-mono text-slate-400 px-1">
-                <span>Code expires in:</span>
-                <span className={`font-bold ${countdown < 60 ? 'text-red-400 animate-pulse' : 'text-primary'}`}>
-                  {formatCountdown(countdown)}
-                </span>
-              </div>
-
-              {/* Action Buttons */}
-              <div className="space-y-3">
-                <button
-                  type="submit"
-                  disabled={isVerifyingOtp || otpDigits.some((d) => !d)}
-                  className="w-full py-3.5 bg-gradient-to-r from-primary to-emerald-400 text-[#070d19] font-headline font-bold text-sm tracking-wide rounded-xl shadow-lg shadow-primary/20 hover:opacity-95 active:scale-[0.99] transition-all flex items-center justify-center gap-2 uppercase cursor-pointer disabled:opacity-50"
-                >
-                  {isVerifyingOtp ? (
-                    <>
-                      <span className="material-symbols-outlined text-base animate-spin" aria-hidden="true">refresh</span>
-                      Verifying & Provisioning...
-                    </>
-                  ) : (
-                    <>
-                      <span className="material-symbols-outlined text-base" aria-hidden="true">check_circle</span>
-                      Complete Registration
-                    </>
+            {mode !== 'forgot' && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs text-slate-400 font-medium">Password</label>
+                  {mode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => { setMode('forgot'); resetMessages(); }}
+                      className="text-xs text-indigo-400 hover:text-indigo-300 transition-colors cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
                   )}
-                </button>
-
-                <div className="flex items-center justify-between pt-2">
+                </div>
+                <div className="relative">
+                  <span className="material-symbols-outlined text-base text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true">lock</span>
+                  <input
+                    id="password"
+                    name="password"
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full pl-9 pr-12 py-2 bg-[#0B1326] border border-white/[0.08] focus:border-indigo-500/50 rounded-xl text-base text-slate-200 focus:outline-none font-mono"
+                    required
+                  />
                   <button
                     type="button"
-                    onClick={() => setShowOtpModal(false)}
-                    className="text-xs font-mono text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
                   >
-                    <span className="material-symbols-outlined text-sm" aria-hidden="true">arrow_back</span>
-                    Back / Edit Email
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleResendOtp}
-                    disabled={isResendingOtp || countdown > 540}
-                    className="text-xs font-mono text-primary hover:underline disabled:opacity-40 disabled:no-underline cursor-pointer"
-                  >
-                    {isResendingOtp ? 'Resending...' : 'Resend Code'}
+                    <span className="material-symbols-outlined text-base" aria-hidden="true">
+                      {showPassword ? 'visibility_off' : 'visibility'}
+                    </span>
                   </button>
                 </div>
+
+                {mode === 'signup' && password.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400">Password Strength:</span>
+                      <span
+                        className={`font-semibold ${
+                          strengthScore <= 1 ? 'text-rose-400' : strengthScore <= 3 ? 'text-amber-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {strengthScore <= 1 ? 'Weak' : strengthScore <= 3 ? 'Medium' : 'Strong'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 h-1.5 rounded-full overflow-hidden bg-white/[0.06]">
+                      <div className={strengthScore >= 1 ? (strengthScore === 1 ? 'bg-rose-500' : strengthScore <= 3 ? 'bg-amber-500' : 'bg-emerald-500') : 'bg-transparent'} />
+                      <div className={strengthScore >= 2 ? (strengthScore <= 3 ? 'bg-amber-500' : 'bg-emerald-500') : 'bg-transparent'} />
+                      <div className={strengthScore >= 3 ? (strengthScore <= 3 ? 'bg-amber-500' : 'bg-emerald-500') : 'bg-transparent'} />
+                      <div className={strengthScore === 4 ? 'bg-emerald-500' : 'bg-transparent'} />
+                    </div>
+                  </div>
+                )}
               </div>
-            </form>
+            )}
+
+            {mode === 'login' && (
+              <div className="flex items-center space-x-2 pt-0.5">
+                <input
+                  type="checkbox"
+                  id="rememberMe"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="text-base w-4 h-4 accent-emerald-400 rounded cursor-pointer"
+                />
+                <label htmlFor="rememberMe" className="text-xs text-slate-400 cursor-pointer select-none">
+                  Keep me signed in
+                </label>
+              </div>
+            )}
+
+            <button
+              id="submit-btn"
+              type="submit"
+              disabled={loading}
+              style={{ padding: '0.625em 1.25em' }}
+              className="w-full bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg shadow-indigo-600/20 flex items-center justify-center space-x-2 mt-2 disabled:opacity-50 cursor-pointer"
+            >
+              <span>
+                {loading
+                  ? 'Processing...'
+                  : mode === 'login'
+                    ? 'Sign In'
+                    : mode === 'signup'
+                      ? 'Submit Access Request'
+                      : 'Send Password Reset Link'}
+              </span>
+              <span className="material-symbols-outlined text-base" aria-hidden="true">arrow_forward</span>
+            </button>
+          </form>
+        )}
+
+        {mode === 'login' && (
+          <div className="pt-2 border-t border-white/[0.06] space-y-2">
+            <div className="text-center text-xs text-slate-500 uppercase tracking-wider">
+              Enterprise Single Sign-On
+            </div>
+            <a
+              href="/api/v1/auth/oidc/authorize?app=cpo&next=%2Fcpo%2F"
+              style={{ padding: '0.5em 1em' }}
+              className="w-full rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-slate-300 hover:text-white text-xs font-medium flex items-center justify-center space-x-2 transition-colors"
+            >
+              <span className="material-symbols-outlined text-sm text-indigo-400" aria-hidden="true">key</span>
+              <span>Continue with Single Sign-On</span>
+            </a>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 };
