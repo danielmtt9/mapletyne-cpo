@@ -134,14 +134,20 @@ class ChargePointHandler201(TransactionMixin, MeterMixin, SecurityMixin):
         self._simulated = vendor == os.getenv("SIMULATED_VENDOR", "VIRTUAL_CHARGER")
 
         async with db.write() as conn:
-            await conn.execute("""
-                INSERT INTO ocpp.charge_points (id, vendor, model, serial_number, firmware_version,
-                                                ocpp_version, status, simulated, last_boot)
-                VALUES ($1, $2, $3, $4, $5, '2.0.1', 'online', $6, NOW())
-                ON CONFLICT (id) DO UPDATE SET
-                    vendor = $2, model = $3, serial_number = $4, firmware_version = $5,
+            updated = await conn.execute("""
+                UPDATE ocpp.charge_points
+                SET vendor = $2, model = $3, serial_number = $4, firmware_version = $5,
                     ocpp_version = '2.0.1', status = 'online', simulated = $6, last_boot = NOW()
+                WHERE id = $1
             """, self.cp_id, vendor, model, serial, firmware, self._simulated)
+            # Never auto-register unknown chargers; require commissioning via API first.
+            if updated == "UPDATE 0":
+                logger.warning(f"[{self.cp_id}] BootNotification 2.0.1 rejected: charger not commissioned")
+                return {
+                    "currentTime": datetime.now(timezone.utc).isoformat(),
+                    "interval": config.ocpp.heartbeat_interval,
+                    "status": RegistrationStatus.REJECTED,
+                }
 
         await redis_state.set_charger(self.cp_id, {
             "status": "online", "vendor": vendor, "model": model,
@@ -237,32 +243,32 @@ class ChargePointHandler201(TransactionMixin, MeterMixin, SecurityMixin):
         finally:
             self._self_healing_active = False
 
+    async def _validate_id_token(self, token_id: str, token_type: str = "ISO14443", cert_chain=None) -> str:
+        """Validate an OCPP 2.0.1 idToken (shared by Authorize and TransactionEvent Started)."""
+        if not token_id:
+            return AuthorizationStatus.INVALID
+        allow_simulated = os.getenv("ALLOW_SIMULATED_TOKENS", "false").lower() in ("true", "1", "yes")
+        if allow_simulated and (
+            token_id.startswith(("APP_", "SIM_", "TEST_", "EVEREST_"))
+            or token_id in ("REMOTE", "DEADBEEF", "04A1B2C3", "ISO15118")
+        ):
+            return AuthorizationStatus.ACCEPTED
+        if token_type == "eMAID" and cert_chain:
+            return await self._validate_contract_cert(token_id, cert_chain)
+        async with db.read() as conn:
+            row = await conn.fetchrow(
+                "SELECT status FROM ocpp.authorization_cache WHERE token = $1", token_id
+            )
+        return row["status"] if row else AuthorizationStatus.INVALID
+
     async def _on_authorize(self, payload: dict) -> dict:
         """Authorization — supports RFID + certificate (P&C)."""
         id_token = payload.get("idToken", {})
         token_id = id_token.get("idToken", "")
         token_type = id_token.get("type", "ISO14443")  # ISO14443=RFID, eMAID=P&C
-
-        # Certificate-based auth (Plug & Charge)
         cert_chain = payload.get("15118CertificateHashData")
 
-        # Guard simulated/test token auto-accept behind ALLOW_SIMULATED_TOKENS env var.
-        allow_simulated = os.getenv("ALLOW_SIMULATED_TOKENS", "true").lower() in ("true", "1", "yes")
-        if allow_simulated and (
-            token_id.startswith(("APP_", "SIM_", "TEST_", "EVEREST_"))
-            or token_id in ("REMOTE", "DEADBEEF", "04A1B2C3", "ISO15118", "BasicAuthSecureKey2026!")
-        ):
-            status = AuthorizationStatus.ACCEPTED
-        elif token_type == "eMAID" and cert_chain:
-            # P&C: validate contract cert against our PKI
-            status = await self._validate_contract_cert(token_id, cert_chain)
-        else:
-            # RFID: look up in auth cache
-            async with db.read() as conn:
-                row = await conn.fetchrow(
-                    "SELECT status FROM ocpp.authorization_cache WHERE token = $1", token_id
-                )
-            status = row["status"] if row else AuthorizationStatus.INVALID
+        status = await self._validate_id_token(token_id, token_type, cert_chain)
 
         await self.event_bus.publish(Event(
             type=EventType.AUTH_RESULT,

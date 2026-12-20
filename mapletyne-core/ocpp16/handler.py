@@ -130,14 +130,20 @@ class ChargePointHandler(ChargePointHelpersMixin):
         )
 
         async with db.write() as conn:
-            await conn.execute("""
-                INSERT INTO ocpp.charge_points (id, vendor, model, serial_number, firmware_version,
-                                                ocpp_version, status, simulated, last_boot)
-                VALUES ($1, $2, $3, $4, $5, '1.6', 'online', $6, NOW())
-                ON CONFLICT (id) DO UPDATE SET
-                    vendor = $2, model = $3, serial_number = $4, firmware_version = $5,
+            updated = await conn.execute("""
+                UPDATE ocpp.charge_points
+                SET vendor = $2, model = $3, serial_number = $4, firmware_version = $5,
                     status = 'online', simulated = $6, last_boot = NOW()
+                WHERE id = $1
             """, self.cp_id, vendor, model, serial, firmware, self._simulated)
+            # Never auto-register unknown chargers; require commissioning via API first.
+            if updated == "UPDATE 0":
+                logger.warning(f"[{self.cp_id}] BootNotification rejected: charger not commissioned")
+                return {
+                    "currentTime": datetime.now(timezone.utc).isoformat(),
+                    "interval": config.ocpp.heartbeat_interval,
+                    "status": RegistrationStatus.REJECTED,
+                }
 
         await redis_state.set_charger(self.cp_id, {
             "status": "online", "vendor": vendor, "model": model,
@@ -189,9 +195,9 @@ class ChargePointHandler(ChargePointHelpersMixin):
         await redis_state.set_charger(self.cp_id, {"status": "online", "last_heartbeat": now.isoformat()})
         async with db.write() as conn:
             await conn.execute("""
-                INSERT INTO ocpp.charge_points (id, ocpp_version, status, last_heartbeat)
-                VALUES ($1, '1.6', 'online', $2)
-                ON CONFLICT (id) DO UPDATE SET status = 'online', last_heartbeat = $2
+                UPDATE ocpp.charge_points
+                SET status = 'online', last_heartbeat = $2
+                WHERE id = $1
             """, self.cp_id, now)
 
         await self.event_bus.publish(Event(
@@ -272,51 +278,56 @@ class ChargePointHandler(ChargePointHelpersMixin):
         finally:
             self._self_healing_active = False
 
+    async def _validate_id_tag(self, id_tag: str) -> tuple[str, dict | None]:
+        """Validate an idTag against ocpp.tokens (shared by Authorize & StartTransaction)."""
+        if not id_tag:
+            return AuthorizationStatus.INVALID, None
+
+        allow_simulated = os.getenv("ALLOW_SIMULATED_TOKENS", "false").lower() in ("true", "1", "yes")
+        if allow_simulated and (
+            id_tag.startswith(("APP_", "SIM_", "TEST_", "EVEREST_"))
+            or id_tag in ("REMOTE", "DEADBEEF", "04A1B2C3", "ISO15118")
+        ):
+            return AuthorizationStatus.ACCEPTED, {"type": "prepaid", "group_id": None}
+
+        async with db.read() as conn:
+            token = await conn.fetchrow(
+                "SELECT t.id, t.uid, t.status, t.valid_from, t.valid_until, t.group_id, g.billing_method "
+                "FROM ocpp.tokens t LEFT JOIN ocpp.token_groups g ON t.group_id = g.id "
+                "WHERE t.uid = $1", id_tag,
+            )
+        if not token:
+            return AuthorizationStatus.INVALID, None
+        if token["valid_until"] and token["valid_until"] < datetime.now(timezone.utc):
+            return AuthorizationStatus.EXPIRED, None
+        if token["valid_from"] and token["valid_from"] > datetime.now(timezone.utc):
+            return AuthorizationStatus.INVALID, None
+        if token["status"] == "active":
+            billing_method = token["billing_method"] or "prepaid"
+            billing_ctx = {
+                "type": "postpaid" if billing_method in ("invoice", "direct_debit") else "prepaid",
+                "group_id": str(token["group_id"]) if token.get("group_id") else None,
+            }
+            try:
+                async with db.write() as conn:
+                    await conn.execute(
+                        "INSERT INTO ocpp.token_events (token_id, event, details, actor)"
+                        " VALUES ($1, 'used', $2, 'charger')",
+                        token["id"], f"Authorized at {self.cp_id}",
+                    )
+            except Exception as exc:
+                logger.warning(f"[{self.cp_id}] Failed to log token usage: {exc}")
+            return AuthorizationStatus.ACCEPTED, billing_ctx
+        if token["status"] == "blocked":
+            return AuthorizationStatus.BLOCKED, None
+        return AuthorizationStatus.INVALID, None
+
     async def _on_authorize(self, payload: dict) -> dict:
         """Authorization request — queries ocpp.tokens."""
         id_tag = payload.get("idTag", "")
-
-        # Guard simulated/test token auto-accept behind ALLOW_SIMULATED_TOKENS env var.
-        allow_simulated = os.getenv("ALLOW_SIMULATED_TOKENS", "true").lower() in ("true", "1", "yes")
-        if allow_simulated and (
-            id_tag.startswith(("APP_", "SIM_", "TEST_", "EVEREST_"))
-            or id_tag in ("REMOTE", "DEADBEEF", "04A1B2C3", "ISO15118", "BasicAuthSecureKey2026!")
-        ):
-            self._last_auth_billing = {"type": "prepaid", "group_id": None}
-            status = AuthorizationStatus.ACCEPTED
-        else:
-            async with db.read() as conn:
-                token = await conn.fetchrow(
-                    "SELECT t.id, t.uid, t.status, t.valid_from, t.valid_until, t.group_id, g.billing_method "
-                    "FROM ocpp.tokens t LEFT JOIN ocpp.token_groups g ON t.group_id = g.id "
-                    "WHERE t.uid = $1", id_tag,
-                )
-            if not token:
-                status = AuthorizationStatus.INVALID
-            elif token["valid_until"] and token["valid_until"] < datetime.now(timezone.utc):
-                status = AuthorizationStatus.EXPIRED
-            elif token["valid_from"] and token["valid_from"] > datetime.now(timezone.utc):
-                status = AuthorizationStatus.INVALID
-            elif token["status"] == "active":
-                billing_method = token["billing_method"] or "prepaid"
-                self._last_auth_billing = {
-                    "type": "postpaid" if billing_method in ("invoice", "direct_debit") else "prepaid",
-                    "group_id": str(token["group_id"]) if token.get("group_id") else None,
-                }
-                status = AuthorizationStatus.ACCEPTED
-                try:
-                    async with db.write() as conn:
-                        await conn.execute(
-                            "INSERT INTO ocpp.token_events (token_id, event, details, actor)"
-                            " VALUES ($1, 'used', $2, 'charger')",
-                            token["id"], f"Authorized at {self.cp_id}",
-                        )
-                except Exception as exc:
-                    logger.warning(f"[{self.cp_id}] Failed to log token usage: {exc}")
-            elif token["status"] == "blocked":
-                status = AuthorizationStatus.BLOCKED
-            else:
-                status = AuthorizationStatus.INVALID
+        status, billing_ctx = await self._validate_id_tag(id_tag)
+        if billing_ctx is not None:
+            self._last_auth_billing = billing_ctx
 
         await self.event_bus.publish(Event(
             type=EventType.AUTH_RESULT, charge_point=self.cp_id,
@@ -326,8 +337,14 @@ class ChargePointHandler(ChargePointHelpersMixin):
         return {"idTagInfo": {"status": status}}
 
     async def _on_start_transaction(self, payload: dict) -> dict:
-        """Delegate to session module."""
-        billing_ctx = getattr(self, '_last_auth_billing', None)
+        """Validate idTag identically to Authorize before creating any transaction row."""
+        id_tag = payload.get("idTag", "")
+        status, billing_ctx = await self._validate_id_tag(id_tag)
+        if status != AuthorizationStatus.ACCEPTED:
+            logger.warning(f"[{self.cp_id}] StartTransaction rejected for idTag='{id_tag}': {status}")
+            return {"transactionId": 0, "idTagInfo": {"status": status}}
+
+        self._last_auth_billing = billing_ctx
         return await handle_start_transaction(
             self.cp_id, self.event_bus, self._simulated, payload, billing_context=billing_ctx,
         )

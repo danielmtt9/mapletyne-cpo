@@ -68,7 +68,12 @@ class TransactionMixin:
         self, txn_id: str, evse_id: int, connector_id: int,
         token_id: str, token_type: str, timestamp: str, trigger: str,
     ) -> dict:
-        """New charging session."""
+        """New charging session (validates idToken identically to Authorize)."""
+        if token_id:
+            status = await self._validate_id_token(token_id, token_type or "ISO14443")
+            if status != "Accepted":
+                logger.warning(f"[{self.cp_id}] TransactionEvent Started rejected for token='{token_id}': {status}")
+                return {"idTokenInfo": {"status": status}}
         auth_method = "pnc" if token_type == "eMAID" else "rfid" if token_id else "remote"
 
         async with db.transaction() as conn:

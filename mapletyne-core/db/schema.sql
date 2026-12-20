@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS ocpp.charge_points (
     last_boot        TIMESTAMPTZ,
     last_heartbeat   TIMESTAMPTZ,
     registered_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ocpp_secret_hash TEXT,
     config           JSONB       NOT NULL DEFAULT '{}',
     metadata         JSONB       NOT NULL DEFAULT '{}'
 );

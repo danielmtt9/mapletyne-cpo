@@ -13,6 +13,7 @@ import websockets
 from websockets.asyncio.server import ServerConnection
 
 from config import config
+from ocpp_auth import process_ocpp_request
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ class OCPP16Server:
             ping_interval=None,  # Disable WS pings — use OCPP heartbeats instead (Maxpower doesn't respond to WS pings)
             ping_timeout=None,
             max_size=65536,
+            process_request=process_ocpp_request,
             logger=logger,
         )
 
