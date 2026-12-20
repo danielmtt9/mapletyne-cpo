@@ -131,6 +131,14 @@ ocpi_app.include_router(tokens_router, prefix="/ocpi/2.2.1/tokens", tags=["Token
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 def _base_url() -> str:
-    """Get the public OCPI base URL."""
+    """Get the public OCPI base URL from PUBLIC_BASE_URL / OCPI_BASE_URL / PRIMARY_DOMAIN."""
     import os
-    return os.getenv("OCPI_BASE_URL", "http://localhost:8000")
+    for key in ("PUBLIC_BASE_URL", "OCPI_BASE_URL"):
+        val = os.getenv(key, "").strip().rstrip("/")
+        if val:
+            return val
+    domain = os.getenv("PRIMARY_DOMAIN", "").strip()
+    if domain and domain not in ("localhost", "127.0.0.1"):
+        scheme = os.getenv("PUBLIC_SCHEME", "https").strip() or "https"
+        return f"{scheme}://{domain}"
+    return "http://localhost:8000"

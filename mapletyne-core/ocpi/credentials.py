@@ -22,12 +22,13 @@ async def _get_ocpi_identity() -> dict:
         s = await get_setting("ocpi")
     except Exception:
         s = {}
+    from ocpi.main import _base_url
     return {
         "country_code":  s.get("country_code")  or os.getenv("OCPI_COUNTRY_CODE", "NL"),
         "party_id":      s.get("party_id")       or os.getenv("OCPI_PARTY_ID", "OCP"),
         "role":          s.get("role")            or "CPO",
         "operator_name": s.get("operator_name")  or os.getenv("OCPI_OPERATOR_NAME", "OpenCPO"),
-        "base_url":      s.get("base_url")        or os.getenv("OCPI_BASE_URL", "http://localhost:8000"),
+        "base_url":      s.get("base_url")        or _base_url(),
     }
 
 
