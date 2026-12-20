@@ -334,37 +334,71 @@ async def login(body: LoginRequest):
 
 @router.post("/sso-exchange")
 async def sso_exchange(request: Request):
-    """Exchange an active Control Plane httpOnly session cookie (mtt_sid) for a CPO Portal token."""
-    control_plane_url = os.getenv("CONTROL_PLANE_API_URL", "http://mttflex-app:8090").strip().rstrip("/")
-    cookie_header = request.headers.get("cookie", "")
-    if not cookie_header or "mtt_sid=" not in cookie_header:
-        raise HTTPException(status_code=401, detail="No active unified session.")
+    """Exchange either a Control Plane httpOnly session cookie (mtt_sid) or a
+    Keycloak RS256 Bearer access token for a CPO Portal token."""
+    auth_header = request.headers.get("authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        bearer_token = auth_header.split(" ", 1)[1].strip()
+        if not bearer_token:
+            raise HTTPException(status_code=401, detail="Empty bearer token.")
+        try:
+            claims = verify_keycloak_token(bearer_token)
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
 
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            sess_resp = await client.get(
-                f"{control_plane_url}/api/v1/auth/session",
-                headers={"Cookie": cookie_header},
-            )
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Unified session verification unavailable: {exc}")
+        email = str(claims.get("email") or claims.get("preferred_username") or "").strip().lower()
+        if not email:
+            raise HTTPException(status_code=401, detail="Keycloak token missing email claim.")
 
-    if sess_resp.status_code != 200:
-        raise HTTPException(status_code=401, detail="Unified session expired.")
+        platform_role_raw = claims.get("platform_role")
+        platform_role_val = (
+            platform_role_raw[0]
+            if isinstance(platform_role_raw, list) and platform_role_raw
+            else platform_role_raw
+        )
+        cp_role = str(platform_role_val or claims.get("role") or "PLATFORM_SRE").upper()
+        roles_lower = {str(r).lower() for r in (claims.get("roles") or [])}
+        raw_apps = claims.get("allowed_apps") or []
+        allowed_apps = [str(a).lower() for a in (raw_apps if isinstance(raw_apps, list) else [raw_apps])]
+        is_superadmin = cp_role == "SUPERADMIN" or str(claims.get("role") or "").lower() == "superadmin"
+        has_cpo_access = is_superadmin or "cpo" in allowed_apps or "app:cpo" in roles_lower or "cpo-admin" in roles_lower
+        if not has_cpo_access:
+            raise HTTPException(status_code=403, detail="Account does not have CPO Portal access.")
 
-    payload = sess_resp.json()
-    cp_user = payload.get("user") or {}
-    email = str(cp_user.get("email") or "").strip().lower()
-    if not payload.get("authenticated") or not email:
-        raise HTTPException(status_code=401, detail="Unified session not authenticated.")
+        user_name = str(claims.get("name") or email.split("@")[0].capitalize())
+    else:
+        control_plane_url = os.getenv("CONTROL_PLANE_API_URL", "http://mttflex-app:8090").strip().rstrip("/")
+        cookie_header = request.headers.get("cookie", "")
+        if not cookie_header or "mtt_sid=" not in cookie_header:
+            raise HTTPException(status_code=401, detail="No active unified session.")
 
-    cp_role = str(cp_user.get("role") or "PLATFORM_SRE").upper()
-    allowed_apps = cp_user.get("allowedApps") or []
-    is_superadmin = cp_role == "SUPERADMIN"
-    if not is_superadmin and "cpo" not in allowed_apps:
-        raise HTTPException(status_code=403, detail="Account does not have CPO Portal access.")
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                sess_resp = await client.get(
+                    f"{control_plane_url}/api/v1/auth/session",
+                    headers={"Cookie": cookie_header},
+                )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Unified session verification unavailable: {exc}")
 
-    user_name = cp_user.get("name") or email.split("@")[0].capitalize()
+        if sess_resp.status_code != 200:
+            raise HTTPException(status_code=401, detail="Unified session expired.")
+
+        payload = sess_resp.json()
+        cp_user = payload.get("user") or {}
+        email = str(cp_user.get("email") or "").strip().lower()
+        is_authed = payload.get("authenticated") is True or payload.get("status") == "success"
+        if not is_authed or not email:
+            raise HTTPException(status_code=401, detail="Unified session not authenticated.")
+
+        cp_role = str(cp_user.get("role") or "PLATFORM_SRE").upper()
+        allowed_apps = [str(a).lower() for a in (cp_user.get("allowedApps") or [])]
+        is_superadmin = cp_role == "SUPERADMIN"
+        if not is_superadmin and "cpo" not in allowed_apps:
+            raise HTTPException(status_code=403, detail="Account does not have CPO Portal access.")
+
+        user_name = cp_user.get("name") or email.split("@")[0].capitalize()
+
     cpo_role = "superadmin" if is_superadmin else "cpo-operator"
     user_id = 1
     try:
@@ -375,7 +409,7 @@ async def sso_exchange(request: Request):
                 await conn.execute("UPDATE ocpp.users SET name = $1, role = $2 WHERE id = $3", user_name, cpo_role, user_id)
             else:
                 new_row = await conn.fetchrow(
-                    "INSERT INTO ocpp.users (email, name, role, password_hash) VALUES ($1, $2, $3, '') RETURNING id",
+                    "INSERT INTO ocpp.users (email, name, role, password_hash) VALUES ($1, $2, $3, '!sso-only!') RETURNING id",
                     email, user_name, cpo_role
                 )
                 if new_row:

@@ -21,7 +21,7 @@ KEYCLOAK_URL = os.getenv("KEYCLOAK_URL", "http://keycloak:8080/auth").rstrip("/"
 KEYCLOAK_REALM = os.getenv("KEYCLOAK_REALM", "control-plane")
 KEYCLOAK_CLIENT_ID = os.getenv("KEYCLOAK_CLIENT_ID", "app-cpo")
 KEYCLOAK_ADMIN = os.getenv("KEYCLOAK_ADMIN", "admin")
-KEYCLOAK_ADMIN_PASSWORD = os.getenv("KEYCLOAK_ADMIN_PASSWORD", "admin")
+KEYCLOAK_ADMIN_PASSWORD = os.getenv("KEYCLOAK_ADMIN_PASSWORD", "")
 
 REALM_URL = f"{KEYCLOAK_URL}/realms/{KEYCLOAK_REALM}"
 CERTS_URL = f"{REALM_URL}/protocol/openid-connect/certs"
