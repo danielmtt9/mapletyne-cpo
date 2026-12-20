@@ -26,7 +26,7 @@ def session_energy(meter_register_kwh: float, meter_start_wh: float) -> float:
 
     Returns session energy in kWh. Never negative.
     """
-    if meter_register_kwh <= 0 or meter_start_wh <= 0:
+    if meter_register_kwh <= 0 or meter_start_wh < 0:
         return 0.0
     return max(0.0, meter_register_kwh - (meter_start_wh / 1000.0))
 
