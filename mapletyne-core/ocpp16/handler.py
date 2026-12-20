@@ -278,8 +278,8 @@ class ChargePointHandler(ChargePointHelpersMixin):
         finally:
             self._self_healing_active = False
 
-    async def _validate_id_tag(self, id_tag: str) -> tuple[str, dict | None]:
-        """Validate an idTag against ocpp.tokens (shared by Authorize & StartTransaction)."""
+    async def _validate_id_tag(self, id_tag: str, organization_id: str | None = None) -> tuple[str, dict | None]:
+        """Validate an idTag against tenant-scoped ocpp.tokens (shared by Authorize & StartTransaction)."""
         if not id_tag:
             return AuthorizationStatus.INVALID, None
 
@@ -291,10 +291,27 @@ class ChargePointHandler(ChargePointHelpersMixin):
             return AuthorizationStatus.ACCEPTED, {"type": "prepaid", "group_id": None}
 
         async with db.read() as conn:
+            org_id = organization_id
+            if org_id is None:
+                try:
+                    cp_row = await conn.fetchrow(
+                        "SELECT organization_id FROM public.charging_stations WHERE ocpp_connection_name = $1 LIMIT 1",
+                        self.cp_id,
+                    )
+                    if cp_row and cp_row.get("organization_id"):
+                        org_id = str(cp_row["organization_id"])
+                except Exception:
+                    org_id = None
+
+            if not org_id:
+                return AuthorizationStatus.INVALID, None
+
             token = await conn.fetchrow(
                 "SELECT t.id, t.uid, t.status, t.valid_from, t.valid_until, t.group_id, g.billing_method "
                 "FROM ocpp.tokens t LEFT JOIN ocpp.token_groups g ON t.group_id = g.id "
-                "WHERE t.uid = $1", id_tag,
+                "WHERE t.uid = $1 AND t.organization_id = $2::uuid",
+                id_tag,
+                org_id,
             )
         if not token:
             return AuthorizationStatus.INVALID, None
