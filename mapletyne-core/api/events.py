@@ -10,9 +10,10 @@ The live data feed for all consumers:
 import asyncio
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timezone
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Callable
 
 import jwt
 from datetime import timedelta
@@ -46,6 +47,98 @@ def get_event_bus() -> EventBus:
 # ── SSE Live Stream ──────────────────────────────────────────────────────
 
 SSE_TICKET_TTL_SECONDS = 60
+DEFAULT_SSE_HEARTBEAT_SECONDS = 25.0
+SSE_HEARTBEAT_SECONDS = float(
+    os.environ.get("SSE_HEARTBEAT_SECONDS", str(DEFAULT_SSE_HEARTBEAT_SECONDS))
+)
+
+
+def _resolve_heartbeat_seconds(heartbeat_seconds: float | None = None) -> float:
+    if heartbeat_seconds is not None:
+        return max(0.01, float(heartbeat_seconds))
+    env_val = os.environ.get("SSE_HEARTBEAT_SECONDS")
+    if env_val is not None:
+        return max(0.01, float(env_val))
+    return max(0.01, float(SSE_HEARTBEAT_SECONDS))
+
+
+async def _stream_with_heartbeat(
+    request: Request,
+    group: str,
+    consumer: str = "sse",
+    types: set[EventType] | None = None,
+    charge_points: set[str] | None = None,
+    sites: set[str] | None = None,
+    batch_size: int = 10,
+    heartbeat_seconds: float | None = None,
+    event_filter: Callable[[Event], bool] | None = None,
+) -> AsyncGenerator[str, None]:
+    bus = get_event_bus()
+    hb = _resolve_heartbeat_seconds(heartbeat_seconds)
+    # Keep Redis XREADGROUP block <= 25000ms so idle streams emit `: ping` before Cloudflare's 100s timeout
+    block_ms = min(25000, max(50, int(hb * 1000)))
+    # Each SSE connection gets its own ephemeral group starting from $ (no replay)
+    await bus.ensure_group(group, start_id="$")
+
+    queue: asyncio.Queue[Event | object] = asyncio.Queue()
+    _done = object()
+
+    async def _pump() -> None:
+        try:
+            async for event in bus.consume(
+                group=group,
+                consumer=consumer,
+                types=types,
+                charge_points=charge_points,
+                sites=sites,
+                batch_size=batch_size,
+                block_ms=block_ms,
+            ):
+                if event_filter is None or event_filter(event):
+                    await queue.put(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("SSE event pump error for group %s: %s", group, exc, exc_info=True)
+        finally:
+            await queue.put(_done)
+
+    pump_task = asyncio.create_task(_pump())
+    try:
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=hb)
+            except asyncio.TimeoutError:
+                if await request.is_disconnected():
+                    break
+                yield ": ping\n\n"
+                continue
+
+            if item is _done:
+                break
+
+            if await request.is_disconnected():
+                break
+
+            event = item  # type: ignore[assignment]
+            yield f"event: {event.type.value}\ndata: {event.to_json()}\nid: {event.event_id}\n\n"
+    except asyncio.CancelledError:
+        pass
+    finally:
+        pump_task.cancel()
+        try:
+            await pump_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        # Clean up ephemeral group on disconnect
+        try:
+            await bus._redis.xgroup_destroy(bus.stream_name, group)
+        except Exception:
+            pass
 
 
 @router.post("/ticket", dependencies=[Depends(management_auth)])
@@ -103,42 +196,19 @@ async def event_stream(
     charger_filter = set(c.strip() for c in chargers.split(",")) if chargers else None
     site_filter = set(s.strip() for s in sites.split(",")) if sites else None
 
-    async def generate() -> AsyncGenerator[str, None]:
-        bus = get_event_bus()
-        # Each SSE connection gets its own ephemeral group starting from $ (no replay)
-        group = f"sse-stream-{uuid.uuid4().hex[:8]}"
-        consumer = "sse"
-        await bus.ensure_group(group, start_id="$")
-
-        try:
-            async for event in bus.consume(
-                group=group,
-                consumer=consumer,
-                types=type_filter,
-                charge_points=charger_filter,
-                sites=site_filter,
-                batch_size=10,
-                block_ms=30000,  # 30s long-poll
-            ):
-                # Check if client disconnected
-                if await request.is_disconnected():
-                    break
-
-                # SSE format
-                yield f"event: {event.type.value}\n"
-                yield f"data: {event.to_json()}\n"
-                yield f"id: {event.event_id}\n\n"
-
-        except asyncio.CancelledError:
-            pass
-        finally:
-            try:
-                await bus._redis.xgroup_destroy(bus.stream_name, group)
-            except Exception:
-                pass
+    # Each SSE connection gets its own ephemeral group starting from $ (no replay)
+    group = f"sse-stream-{uuid.uuid4().hex[:8]}"
 
     return StreamingResponse(
-        generate(),
+        _stream_with_heartbeat(
+            request=request,
+            group=group,
+            consumer="sse",
+            types=type_filter,
+            charge_points=charger_filter,
+            sites=site_filter,
+            batch_size=10,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -203,62 +273,34 @@ async def stream_info():
 @router.get("/chargers/{cp_id}/live", dependencies=[Depends(require_site_operator)])
 async def charger_live(cp_id: str, request: Request):
     """Live SSE stream for a single charger — only new events, no history replay."""
-    async def generate():
-        bus = get_event_bus()
-        # Each SSE connection gets its own ephemeral group starting from $
-        group = f"sse-cp-{cp_id}-{uuid.uuid4().hex[:8]}"
-        consumer = "sse"
-        await bus.ensure_group(group, start_id="$")
-
-        try:
-            async for event in bus.consume(
-                group=group,
-                consumer=consumer,
-                charge_points={cp_id},
-                block_ms=30000,
-            ):
-                if await request.is_disconnected():
-                    break
-                yield f"event: {event.type.value}\ndata: {event.to_json()}\nid: {event.event_id}\n\n"
-        finally:
-            # Clean up ephemeral group on disconnect
-            try:
-                await bus._redis.xgroup_destroy(bus.stream_name, group)
-            except Exception:
-                pass
-
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    group = f"sse-cp-{cp_id}-{uuid.uuid4().hex[:8]}"
+    return StreamingResponse(
+        _stream_with_heartbeat(
+            request=request,
+            group=group,
+            consumer="sse",
+            charge_points={cp_id},
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/sessions/{session_id}/live")
 async def session_live(session_id: str, request: Request):
     """Live SSE stream for a single session — only new events, no history replay."""
-    async def generate():
-        bus = get_event_bus()
-        group = f"sse-sess-{uuid.uuid4().hex[:8]}"
-        consumer = "sse"
-        await bus.ensure_group(group, start_id="$")
-
-        try:
-            async for event in bus.consume(
-                group=group,
-                consumer=consumer,
-                types={EventType.SESSION_METER, EventType.SESSION_STOP, EventType.SESSION_CDR},
-                block_ms=30000,
-            ):
-                if await request.is_disconnected():
-                    break
-                if event.session_id == session_id:
-                    yield f"event: {event.type.value}\ndata: {event.to_json()}\nid: {event.event_id}\n\n"
-        finally:
-            try:
-                await bus._redis.xgroup_destroy(bus.stream_name, group)
-            except Exception:
-                pass
-
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    group = f"sse-sess-{uuid.uuid4().hex[:8]}"
+    return StreamingResponse(
+        _stream_with_heartbeat(
+            request=request,
+            group=group,
+            consumer="sse",
+            types={EventType.SESSION_METER, EventType.SESSION_STOP, EventType.SESSION_CDR},
+            event_filter=lambda event: event.session_id == session_id,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 # ── Webhooks ─────────────────────────────────────────────────────────────
