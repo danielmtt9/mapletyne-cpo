@@ -108,18 +108,62 @@ def verify_secret(secret: str, stored_hash: str) -> bool:
     return False
 
 
+_TENANT_SCHEMA_RE = re.compile(r"tenant_[a-z0-9_]{2,56}")
+
+
+def _extract_bool_flag(row: object) -> bool:
+    if row is None:
+        return False
+    if isinstance(row, (tuple, list)):
+        return bool(row[0]) if row else False
+    if hasattr(row, "get"):
+        if "has_rows" in row:
+            return bool(row["has_rows"])
+        return bool(next(iter(row.values()), False))
+    try:
+        return bool(row["has_rows"])
+    except Exception:
+        try:
+            return bool(row[0])
+        except Exception:
+            return False
+
+
 async def lookup_charger_secret_hash(cp_id: str) -> str | None:
     """Look up commissioned charger's secret hash from Postgres."""
     from state.postgres import db
 
+    tenant_schema = os.getenv("TENANT_SCHEMA", "").strip()
+    if tenant_schema and not _TENANT_SCHEMA_RE.fullmatch(tenant_schema):
+        _rate_limited_warn("badschema", f"OCPP auth rejected: invalid TENANT_SCHEMA '{tenant_schema}'")
+        return None
+
     async with db.read() as conn:
-        row = await conn.fetchrow(
-            "SELECT ocpp_secret_hash FROM public.charging_stations WHERE ocpp_connection_name = $1 LIMIT 1",
-            cp_id,
-        )
-        if row and row["ocpp_secret_hash"]:
-            return str(row["ocpp_secret_hash"])
-        # Fallback if core-only deployment stores hashes directly on ocpp.charge_points
+        if tenant_schema:
+            try:
+                in_tenant = await conn.fetchrow(
+                    f'SELECT 1 FROM "{tenant_schema}".charging_stations WHERE ocpp_connection_name = $1 LIMIT 1',
+                    cp_id,
+                )
+                if not in_tenant:
+                    exists_row = await conn.fetchrow(
+                        f'SELECT EXISTS(SELECT 1 FROM "{tenant_schema}".charging_stations) AS has_rows'
+                    )
+                    if _extract_bool_flag(exists_row):
+                        return None
+            except Exception as exc:
+                logger.debug(f"Tenant schema charger check skipped for '{tenant_schema}': {exc}")
+
+        try:
+            row = await conn.fetchrow(
+                "SELECT ocpp_secret_hash FROM public.charging_stations WHERE ocpp_connection_name = $1 LIMIT 1",
+                cp_id,
+            )
+            if row and row["ocpp_secret_hash"]:
+                return str(row["ocpp_secret_hash"])
+        except Exception:
+            pass
+        # Fallback if core-only deployment or tenant_role_* reads hashes directly from ocpp.charge_points
         try:
             row2 = await conn.fetchrow(
                 "SELECT ocpp_secret_hash FROM ocpp.charge_points WHERE id = $1 LIMIT 1",

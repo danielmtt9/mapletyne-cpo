@@ -303,6 +303,9 @@ class ChargePointHandler(ChargePointHelpersMixin):
                 except Exception:
                     org_id = None
 
+            if org_id is None:
+                org_id = os.getenv("TENANT_ORGANIZATION_ID", "").strip() or None
+
             if not org_id:
                 return AuthorizationStatus.INVALID, None
 
