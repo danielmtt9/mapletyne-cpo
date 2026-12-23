@@ -90,6 +90,9 @@ CREATE TABLE IF NOT EXISTS ocpp.sessions (
     billing_group_id UUID
 );
 
+-- Integer transaction IDs for OCPP 1.6 StartTransaction (tenant roles cannot CREATE).
+CREATE SEQUENCE IF NOT EXISTS ocpp.transaction_id_seq START WITH 1;
+
 CREATE INDEX IF NOT EXISTS idx_sessions_charge_point ON ocpp.sessions (charge_point, start_time DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_auth ON ocpp.sessions (auth_id, start_time DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_status ON ocpp.sessions (status) WHERE status = 'active';

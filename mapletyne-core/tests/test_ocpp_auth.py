@@ -201,3 +201,12 @@ def test_lookup_charger_secret_hash_permission_denied_fallback_and_tenant_isolat
         monkeypatch.setenv("TENANT_SCHEMA", "tenant_bad; DROP TABLE users")
         assert asyncio.run(ocpp_auth.lookup_charger_secret_hash("CP-TENANT-01")) is None
         assert fake_conn.queries == []
+
+
+def test_start_transaction_uses_existing_sequence_without_create():
+    """Tenant DB roles have USAGE on ocpp but not CREATE; StartTransaction must nextval only."""
+    session_src = (CORE_DIR / "ocpp16" / "session.py").read_text(encoding="utf-8")
+    schema_src = (CORE_DIR / "db" / "schema.sql").read_text(encoding="utf-8")
+    assert "CREATE SEQUENCE" not in session_src
+    assert "nextval('ocpp.transaction_id_seq')" in session_src
+    assert "CREATE SEQUENCE IF NOT EXISTS ocpp.transaction_id_seq" in schema_src

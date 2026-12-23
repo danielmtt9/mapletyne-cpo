@@ -41,8 +41,9 @@ async def handle_start_transaction(
             RETURNING id, id::text as session_id
         """, cp_id, connector_id, id_tag, timestamp, simulated, float(meter_start), billing_type, billing_group_id)
 
-        # Generate a transaction ID (OCPP 1.6 requires integer)
-        await conn.execute("CREATE SEQUENCE IF NOT EXISTS ocpp.transaction_id_seq START WITH 1")
+        # Generate a transaction ID (OCPP 1.6 requires integer).
+        # Tenant roles have USAGE on schema ocpp but not CREATE, so the sequence
+        # is created by schema/migration bootstrap rather than at runtime.
         transaction_id = await conn.fetchval(
             "UPDATE ocpp.sessions SET transaction_id = nextval('ocpp.transaction_id_seq') WHERE id = $1 RETURNING transaction_id",
             session["id"],
