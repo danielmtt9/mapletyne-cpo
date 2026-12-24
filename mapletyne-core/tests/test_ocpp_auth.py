@@ -210,3 +210,12 @@ def test_start_transaction_uses_existing_sequence_without_create():
     assert "CREATE SEQUENCE" not in session_src
     assert "nextval('ocpp.transaction_id_seq')" in session_src
     assert "CREATE SEQUENCE IF NOT EXISTS ocpp.transaction_id_seq" in schema_src
+
+
+def test_boot_and_disconnect_sync_charging_stations_online_flag():
+    handler_src = (CORE_DIR / "ocpp16" / "handler.py").read_text(encoding="utf-8")
+    helper_src = (CORE_DIR / "ocpp_station_state.py").read_text(encoding="utf-8")
+    assert "sync_station_online(self.cp_id, True)" in handler_src
+    assert "sync_station_online(self.cp_id, False)" in handler_src
+    assert "charging_stations" in helper_src
+    assert "is_online" in helper_src

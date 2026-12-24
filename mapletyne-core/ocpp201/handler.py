@@ -36,6 +36,7 @@ from ocpp201.transaction import TransactionMixin
 from ocpp201.meter import MeterMixin
 from ocpp201.security import SecurityMixin
 from ocpp201.schemas import validate_ocpp201_payload
+from ocpp_station_state import sync_station_online
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,8 @@ class ChargePointHandler201(TransactionMixin, MeterMixin, SecurityMixin):
                   "firmware": firmware, "reason": reason},
         ))
 
+        await sync_station_online(self.cp_id, True)
+
         logger.info(f"[{self.cp_id}] Boot 2.0.1: {vendor} {model} reason={reason}"
                      + (" [SIM]" if self._simulated else ""))
 
@@ -179,6 +182,7 @@ class ChargePointHandler201(TransactionMixin, MeterMixin, SecurityMixin):
         await redis_state.set_charger(self.cp_id, {"last_heartbeat": now.isoformat()})
         async with db.write() as conn:
             await conn.execute("UPDATE ocpp.charge_points SET last_heartbeat = $1 WHERE id = $2", now, self.cp_id)
+        await sync_station_online(self.cp_id, True)
         return {"currentTime": now.isoformat()}
 
     async def _on_status_notification(self, payload: dict) -> dict:
@@ -397,6 +401,7 @@ class ChargePointHandler201(TransactionMixin, MeterMixin, SecurityMixin):
         await redis_state.set_charger(self.cp_id, {"status": "offline"})
         async with db.write() as conn:
             await conn.execute("UPDATE ocpp.charge_points SET status = 'offline' WHERE id = $1", self.cp_id)
+        await sync_station_online(self.cp_id, False)
         await self.event_bus.publish(Event(
             type=EventType.CHARGER_OFFLINE, charge_point=self.cp_id,
             simulated=self._simulated, data={}))

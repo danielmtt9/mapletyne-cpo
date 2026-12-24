@@ -40,6 +40,7 @@ from ocpp16.meter import handle_meter_values, session_energy, parse_sampled_valu
 from charger_profiles.registry import resolve_profile, ChargerProfile, GENERIC_OCPP16
 from ocpp16.handler_helpers import ChargePointHelpersMixin
 from ocpp16.schemas import validate_ocpp16_payload
+from ocpp_station_state import sync_station_online
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,8 @@ class ChargePointHandler(ChargePointHelpersMixin):
         self.profile = resolve_profile(vendor, model, firmware)
         await redis_state.set_charger(self.cp_id, {"profile": self.profile.id})
 
+        await sync_station_online(self.cp_id, True)
+
         logger.info(f"[{self.cp_id}] Boot: {vendor} {model} (fw: {firmware}) "
                     f"profile={self.profile.id}" + (" [SIMULATED]" if self._simulated else ""))
 
@@ -199,6 +202,7 @@ class ChargePointHandler(ChargePointHelpersMixin):
                 SET status = 'online', last_heartbeat = $2
                 WHERE id = $1
             """, self.cp_id, now)
+        await sync_station_online(self.cp_id, True)
 
         await self.event_bus.publish(Event(
             type=EventType.CHARGER_HEARTBEAT, charge_point=self.cp_id,
@@ -426,6 +430,7 @@ class ChargePointHandler(ChargePointHelpersMixin):
             await conn.execute(
                 "UPDATE ocpp.charge_points SET status = 'offline' WHERE id = $1", self.cp_id,
             )
+        await sync_station_online(self.cp_id, False)
         await self.event_bus.publish(Event(
             type=EventType.CHARGER_OFFLINE, charge_point=self.cp_id,
             simulated=self._simulated, data={},
