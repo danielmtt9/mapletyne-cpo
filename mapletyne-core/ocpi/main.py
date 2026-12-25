@@ -131,7 +131,7 @@ ocpi_app.include_router(tokens_router, prefix="/ocpi/2.2.1/tokens", tags=["Token
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 def _base_url() -> str:
-    """Get the public OCPI base URL from PUBLIC_BASE_URL / OCPI_BASE_URL / PRIMARY_DOMAIN."""
+    """Get the public OCPI base URL from PUBLIC_BASE_URL / OCPI_BASE_URL / host settings env."""
     import os
     for key in ("PUBLIC_BASE_URL", "OCPI_BASE_URL"):
         val = os.getenv(key, "").strip().rstrip("/")
@@ -141,4 +141,12 @@ def _base_url() -> str:
     if domain and domain not in ("localhost", "127.0.0.1"):
         scheme = os.getenv("PUBLIC_SCHEME", "https").strip() or "https"
         return f"{scheme}://{domain}"
+    base = os.getenv("BASE_DOMAIN", "").strip()
+    label = (os.getenv("PLATFORM_LABEL") or os.getenv("COMPOSE_PROJECT_NAME") or "").strip()
+    template = os.getenv("CONTROL_PLANE_HOST_TEMPLATE", "{label}").strip() or "{label}"
+    if base and base not in ("localhost", "127.0.0.1") and label:
+        host_label = template.replace("{label}", label)
+        if "." not in host_label:
+            scheme = os.getenv("PUBLIC_SCHEME", "https").strip() or "https"
+            return f"{scheme}://{host_label}.{base}"
     return "http://localhost:8000"
